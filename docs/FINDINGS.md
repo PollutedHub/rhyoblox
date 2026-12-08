@@ -2,6 +2,46 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Error 260 / "actions do nothing": QUIC was only serviced between frames; now on its own thread (2026-12-08)
+
+Build `6cb595b`, 2026-12-08 23:03, place 72858262610964, ended in the
+"Disconnected - There was a problem receiving data (Error Code: 260)" dialog.
+The new `[net]` lines settle the earlier question: the receive side never
+stuck (`rx` == `to_game`, `buffered=0`, no WARNING). Instead the server
+nearly stopped sending: stream bytes 18,088 KB at 30 s, 18,165 KB at 60 s
+(77 KB in 30 s after ~18 MB in the first 30), datagrams in 76 -> 143 while
+datagrams out went 32 -> 408. At 63 s the server sent two
+`CLOSE_WEBTRANSPORT_SESSION` capsules and the engine logged "Client has been
+disconnected with reason: Error while receiving data". The 30 s mark is where
+`[health]` shows `fps=0.7 worst=5041ms`: multi-second frames.
+
+Cause: `wt_pump` - every UDP read, ngtcp2 timer, ACK and retransmission - ran
+only on the main thread between engine frames, 16 packets read and one packet
+written per pump. A 2-5 s frame meant no reads, no ACKs and no
+retransmissions for that long: the 64 KiB Windows UDP buffer overflows, the
+server sees loss and no ACKs, its congestion control collapses, and the
+session limps until the server gives up. Sessions without a long freeze
+worked, hence "sometimes".
+
+Fix (`src/webtransport.c`):
+
+- `wt_service_conn` is the old per-connection pump body. Once a session's
+  CONNECT is accepted (and it has an owner) it is marked `net_ready` and a
+  dedicated SDL thread (`rbx-network-io`, high priority) services it: select
+  on the sockets with a 1 ms timeout, then read up to 128 packets, run expired
+  timers, and write every packet ngtcp2 has ready (up to 64, was 1), all
+  under `g_wt_lock`. Main's `wt_pump` still drives the handshake and CONNECT,
+  so setup is unchanged. `WEBLOX_WT_MAIN_THREAD=1` restores main-only.
+- The network thread runs no engine code: `g_wt_net_thread` makes
+  `wt_self_tcb()` return 0, so every signal and received byte is queued for
+  the owner (the WasmRna worker, whose loop does not depend on main's frame
+  rate) - the same queue main used.
+- `SO_RCVBUF` 4 MiB on the UDP socket; `wt_flush_raw` writes up to 64
+  packets per call (was 8).
+- `wt_shutdown` stops the thread and resets connections under the lock.
+
+Not yet confirmed by a run.
+
 ### Intermittent "actions do nothing" in game: [net] diagnostics; launcher options; status file (2026-12-08)
 
 User report on `9773ef9` (place 72858262610964): sometimes, often after about

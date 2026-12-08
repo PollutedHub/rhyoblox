@@ -292,6 +292,9 @@ typedef struct {
   u64 ring_full;
   u64 consumed_calls;
   u64 capsules;
+  /* Set once the CONNECT is accepted and connect_success is queued: from then
+   * on the network thread services this connection (see wt_net_thread). */
+  int net_ready;
 
   wt_socket sock;
   int sock_connected;
@@ -340,6 +343,7 @@ static int g_sockets_ready;
  * recursive, so a callback that re-enters an import on the same thread is
  * safe. */
 static SDL_Mutex* g_wt_lock;
+static SDL_AtomicInt g_wt_net_stop;  /* network thread: set on shutdown */
 
 /* The per-packet "[wt] read N B" trace fires for every QUIC datagram and
  * floods the log once a game is streaming. Gate it behind WC_WT_STREAM_LOG
@@ -470,11 +474,22 @@ static void wt_signal(const char* name, const u32* args, u32 argc) {
  * pump, this queues the event and rings the owner's mailbox; the owner's
  * service loop then calls embind with its own instance.  A signal raised on
  * the owner itself runs inline. */
+/* The network thread (wt_net_thread) runs no engine code at all: it is never
+ * a connection's owner, so every signal and every received byte it produces
+ * goes through the owner's queue, exactly like main's QUIC pump did. */
+static _Thread_local int g_wt_net_thread;
+
+static u32 wt_self_tcb(void) {
+  if (g_wt_net_thread) return 0;
+  w2c_WebClient* inst = weblox_fiber_instance();
+  return inst ? w2c_WebClient_pthread_self(inst) : 0;
+}
+
 static void wt_signal_owner(wt_conn* c, const char* name, const u32* args,
                             u32 argc) {
-  w2c_WebClient* inst = weblox_fiber_instance();
-  u32 self = inst ? w2c_WebClient_pthread_self(inst) : 0;
+  u32 self = wt_self_tcb();
   if (!c || !c->owner || self == c->owner) {
+    if (g_wt_net_thread) return; /* never: net thread only serves owned conns */
     wt_signal(name, args, argc);
     return;
   }
@@ -513,9 +528,10 @@ static void wt_stats_call(w2c_WebClient* inst, u32 id, const f64* v) {
 }
 
 static void wt_stats_signal(wt_conn* c, const f64* v) {
-  w2c_WebClient* inst = weblox_fiber_instance();
-  u32 self = inst ? w2c_WebClient_pthread_self(inst) : 0;
+  w2c_WebClient* inst = g_wt_net_thread ? NULL : weblox_fiber_instance();
+  u32 self = wt_self_tcb();
   if (!c || !c->owner || self == c->owner) {
+    if (g_wt_net_thread) return;
     wt_stats_call(inst ? inst : g_wt_signal_inst, c ? c->id : 0, v);
     return;
   }
@@ -702,8 +718,7 @@ static void wt_signal_connect_success(wt_conn* c) {
    * not the 1200 frame limit: the engine sizes its hello datagram from this
    * value, and 1200 does not fit a QUIC datagram frame. */
   u32 args[2] = {c->id, 1149};
-  w2c_WebClient* inst = weblox_fiber_instance();
-  u32 self = inst ? w2c_WebClient_pthread_self(inst) : 0;
+  u32 self = wt_self_tcb();
   if (!c->owner || self == c->owner) {
     if (c->report_handshake) wt_signal_handshake(c);
     fprintf(stderr, "[wt] signal connect_success id=%u mtu=%u\n", c->id, 1149u);
@@ -950,9 +965,9 @@ static void wt_deliver_local(wt_conn* c, u32 kind, u32 sid,
 static void wt_deliver(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf,
                        u32 len) {
   if (!c || !len) return;
-  w2c_WebClient* inst = weblox_fiber_instance();
-  u32 self = inst ? w2c_WebClient_pthread_self(inst) : 0;
+  u32 self = wt_self_tcb();
   if (!c->owner || self == c->owner) {
+    if (g_wt_net_thread) { ++c->dropped; return; } /* never: see wt_signal_owner */
     wt_deliver_local(c, kind, sid, buf, len);
     chunk_flush(c);
     return;
@@ -1505,6 +1520,8 @@ static int wt_h3_end_headers(nghttp3_conn* h3, int64_t stream_id, int fin,
   fprintf(stderr, "[wt] CONNECT accepted: status=%d draft=%s\n",
           c->connect_status, c->draft[0] ? c->draft : "(none)");
   wt_signal_connect_success(c);
+  /* Only an owned connection may move to the network thread. */
+  if (c->owner) c->net_ready = 1;
   return 0;
 }
 
@@ -1732,6 +1749,14 @@ static int wt_open_socket(wt_conn* c) {
   if (!ai) { freeaddrinfo(res); return -1; }
   c->sock = socket(ai->ai_family, SOCK_DGRAM, IPPROTO_UDP);
   if (c->sock == WT_BAD_SOCKET) { freeaddrinfo(res); return -1; }
+  {
+    /* Windows' default UDP receive buffer is 64 KiB: one server burst while
+     * the reader is busy overflows it and QUIC sees heavy loss.  Ask for
+     * 4 MiB (the OS may grant less). */
+    int rcvbuf = 4 * 1024 * 1024;
+    setsockopt(c->sock, SOL_SOCKET, SO_RCVBUF, (const char*)&rcvbuf,
+               (int)sizeof rcvbuf);
+  }
 #if defined(_WIN32)
   u_long mode = 1;
   ioctlsocket(c->sock, FIONBIO, &mode);
@@ -1835,7 +1860,7 @@ static void wt_raw_push(wt_conn* c, int64_t stream_id,
  * frames.  A full packet leaves the rest queued for the next pump. */
 static void wt_flush_raw(wt_conn* c) {
 #if defined(WEBLOX_HAVE_NGTCP2)
-  for (int pass = 0; c->raw && c->qc && pass < 8; ++pass) {
+  for (int pass = 0; c->raw && c->qc && pass < 64; ++pass) {
     wt_raw* w = c->raw;
     ngtcp2_vec vec;
     vec.base = w->data ? w->data + w->off : NULL;
@@ -2586,8 +2611,14 @@ bool wt_init(void) {
 }
 
 void wt_shutdown(void) {
+#if WT_BACKEND_READY
+  SDL_SetAtomicInt(&g_wt_net_stop, 1);
+#endif
+  /* The network thread services connections under this lock. */
+  if (g_wt_lock) SDL_LockMutex(g_wt_lock);
   for (int i = 0; i < WT_CONN_MAX; ++i)
     if (g_conns[i].used) wt_conn_reset(&g_conns[i]);
+  if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
 #if WT_BACKEND_READY
   ngtcp2_crypto_ossl_free();
 #endif
@@ -2602,95 +2633,183 @@ void wt_shutdown(void) {
   }
 }
 
+#if WT_BACKEND_READY
+/* One connection's QUIC I/O: send queued control/stream bytes, read every
+ * waiting UDP packet into ngtcp2 (and on through h3 to the engine's queue),
+ * run expired timers and write ACKs/retransmissions, report stats.  Called
+ * with g_wt_lock held, from main's wt_pump during setup and from the network
+ * thread once the session is up. */
+static void wt_service_conn(wt_conn* c) {
+
+  /* The control stream is host-owned; flush it before h3 streams. */
+  wt_flush_raw(c);
+
+  /* Incoming UDP datagrams -> QUIC -> h3 -> engine receive ring. */
+  for (int n = 0; n < 128; ++n) {
+    fd_set readfds;
+    FD_ZERO(&readfds);
+    FD_SET(c->sock, &readfds);
+    struct timeval tv = {0, 0};
+    if (select((int)c->sock + 1, &readfds, NULL, NULL, &tv) <= 0 ||
+        !FD_ISSET(c->sock, &readfds))
+      break;
+    wt_ssize nread = recv(c->sock, (char*)c->pkt, sizeof c->pkt, 0);
+    if (nread <= 0) break;
+    wt_pcap_write(0, c, c->pkt, (size_t)nread);
+    ngtcp2_pkt_info pi;
+    memset(&pi, 0, sizeof pi);
+    /* A fresh clock on every call: ngtcp2 asserts a non-decreasing
+     * timestamp, and wt_flush_raw above already advanced it. */
+    int rv = ngtcp2_conn_read_pkt(c->qc, &c->qpath, &pi, c->pkt,
+                                  (size_t)nread,
+                                  (ngtcp2_tstamp)wt_now_us());
+    if (wt_read_log())
+      fprintf(stderr,
+              "[wt] read %ld B rv=%d hs=%d closing=%d draining=%d\n",
+              (long)nread, rv,
+              ngtcp2_conn_get_handshake_completed(c->qc) != 0,
+              ngtcp2_conn_in_closing_period(c->qc) != 0,
+              ngtcp2_conn_in_draining_period(c->qc) != 0);
+    if (rv != 0 && rv != NGTCP2_ERR_DRAINING) {
+      fprintf(stderr, "[wt] read pkt: %s\n", ngtcp2_strerror(rv));
+      wt_signal_connect_error(c, rv);
+      wt_conn_reset(c);
+      break;
+    }
+  }
+  if (!c->used) return;
+
+  /* Retransmission / keep-alive packets.  `write_pkt` runs on every pump,
+   * not only when a timer expired: a Retry makes the client resend the
+   * Initial with the server's token at once, and `ngtcp2_conn_get_expiry`
+   * did not report that.  Measured 2026-12-04: the server's only reply was
+   * a 113 B Retry from :62090 (pcap: `f0` long header, kind 3, our SCID as
+   * DCID, a 20 B server SCID and a 62 B token) and nothing was sent back
+   * after it. */
+  if (ngtcp2_conn_get_expiry(c->qc) <= (ngtcp2_tstamp)wt_now_us())
+    ngtcp2_conn_handle_expiry(c->qc, (ngtcp2_tstamp)wt_now_us());
+  /* Send everything ngtcp2 has ready (ACKs, retransmissions, probes),
+   * not one packet per pass. */
+  for (int k = 0; k < 64; ++k) {
+    ngtcp2_ssize nwrite = ngtcp2_conn_write_pkt(
+        c->qc, &c->qpath, NULL, c->pkt, sizeof c->pkt,
+        (ngtcp2_tstamp)wt_now_us());
+    if (nwrite <= 0) break;
+    wt_send_packet(c, c->pkt, (size_t)nwrite);
+  }
+  if (c->handshake_done && !c->connect_opened && !c->connect_sent &&
+      c->h3)
+    wt_open_h3_connect(c);
+  wt_flush_pending(c);
+  if (c->stats_interval_ms && c->handshake_done &&
+      wt_now_ns() >= c->next_stats_ns) {
+    c->next_stats_ns =
+        wt_now_ns() + (int64_t)c->stats_interval_ms * 1000000LL;
+    ngtcp2_conn_info info;
+    memset(&info, 0, sizeof info);
+    ngtcp2_conn_get_conn_info(c->qc, &info);
+    const f64 v[16] = {
+        (f64)info.smoothed_rtt / 1e6, (f64)info.min_rtt / 1e6,
+        (f64)info.rttvar / 1e6,        -1.0,
+        (f64)info.pkt_sent,            (f64)info.bytes_sent,
+        -1.0,                          (f64)info.pkt_recv,
+        (f64)info.bytes_recv,          (f64)info.pkt_lost,
+        (f64)info.bytes_lost,          (f64)c->dropped,
+        -1.0,                          -1.0,
+        -1.0,                          -1.0,
+    };
+    static int logged;
+    if (!logged) {
+      logged = 1;
+      fprintf(stderr, "[wt] stats rtt=%.1fms min=%.1fms sent=%llu recv=%llu\n",
+              v[0], v[1], (unsigned long long)info.pkt_sent,
+              (unsigned long long)info.pkt_recv);
+    }
+    wt_stats_signal(c, v);
+  }
+}
+
+/* Network thread (2026-12-08).  QUIC used to be serviced only between frames
+ * on the main thread, so a 2-5 s frame (loading, shader compiles) meant no
+ * UDP reads, no ACKs and no retransmissions for that long: the 64 KiB socket
+ * buffer overflowed, the server's congestion control collapsed, server
+ * traffic fell to a trickle, and ~30 s later the server closed the session
+ * ("Error while receiving data", error 260) - the intermittent "actions do
+ * nothing, reset never respawns" bug.  A browser runs its network stack off
+ * the page's main thread; so does this.  The thread runs no engine code:
+ * everything it receives is queued for the connection's owner (the WasmRna
+ * worker), which is independent of main's frame rate.  WEBLOX_WT_MAIN_THREAD=1
+ * keeps the old main-thread-only pump. */
+static SDL_Thread* g_wt_net;
+static int g_wt_net_running;
+
+static int SDLCALL wt_net_main(void* arg) {
+  (void)arg;
+  g_wt_net_thread = 1;
+  SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH);
+  fprintf(stderr, "[wt] network thread running\n");
+  while (!SDL_GetAtomicInt(&g_wt_net_stop)) {
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    int n = 0;
+    wt_socket maxs = 0;
+    if (g_wt_lock) SDL_LockMutex(g_wt_lock);
+    for (int i = 0; i < WT_CONN_MAX; ++i) {
+      wt_conn* c = &g_conns[i];
+      if (!c->used || !c->qc || !c->net_ready || c->sock == WT_BAD_SOCKET) continue;
+      FD_SET(c->sock, &rfds);
+      if (c->sock > maxs) maxs = c->sock;
+      ++n;
+    }
+    if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
+    if (n) {
+      /* Wake for a packet, or after 1 ms for ngtcp2's timers. */
+      struct timeval tv = {0, 1000};
+      if (select((int)maxs + 1, &rfds, NULL, NULL, &tv) < 0) SDL_Delay(1);
+    } else {
+      SDL_Delay(5);
+      continue;
+    }
+    if (g_wt_lock) SDL_LockMutex(g_wt_lock);
+    for (int i = 0; i < WT_CONN_MAX; ++i) {
+      wt_conn* c = &g_conns[i];
+      if (c->used && c->qc && c->net_ready) wt_service_conn(c);
+    }
+    if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
+  }
+  return 0;
+}
+
+static void wt_net_start(void) {
+  static int tried;
+  if (tried) return;
+  tried = 1;
+  if (getenv("WEBLOX_WT_MAIN_THREAD")) {
+    fprintf(stderr, "[wt] network thread disabled (WEBLOX_WT_MAIN_THREAD)\n");
+    return;
+  }
+  g_wt_net = SDL_CreateThread(wt_net_main, "rbx-network-io", NULL);
+  if (g_wt_net) {
+    g_wt_net_running = 1;
+    SDL_DetachThread(g_wt_net);
+  } else {
+    fprintf(stderr, "[wt] network thread failed (%s); pumping on main\n",
+            SDL_GetError());
+  }
+}
+#endif
+
 void wt_pump(void) {
 #if WT_BACKEND_READY
   if (!g_sockets_ready) return;
+  wt_net_start();
   if (g_wt_lock) SDL_LockMutex(g_wt_lock);
   for (int i = 0; i < WT_CONN_MAX; ++i) {
     wt_conn* c = &g_conns[i];
     if (!c->used || !c->qc) continue;
-
-    /* The control stream is host-owned; flush it before h3 streams. */
-    wt_flush_raw(c);
-
-    /* Incoming UDP datagrams -> QUIC -> h3 -> engine receive ring. */
-    for (int n = 0; n < 16; ++n) {
-      fd_set readfds;
-      FD_ZERO(&readfds);
-      FD_SET(c->sock, &readfds);
-      struct timeval tv = {0, 0};
-      if (select((int)c->sock + 1, &readfds, NULL, NULL, &tv) <= 0 ||
-          !FD_ISSET(c->sock, &readfds))
-        break;
-      wt_ssize nread = recv(c->sock, (char*)c->pkt, sizeof c->pkt, 0);
-      if (nread <= 0) break;
-      wt_pcap_write(0, c, c->pkt, (size_t)nread);
-      ngtcp2_pkt_info pi;
-      memset(&pi, 0, sizeof pi);
-      /* A fresh clock on every call: ngtcp2 asserts a non-decreasing
-       * timestamp, and wt_flush_raw above already advanced it. */
-      int rv = ngtcp2_conn_read_pkt(c->qc, &c->qpath, &pi, c->pkt,
-                                    (size_t)nread,
-                                    (ngtcp2_tstamp)wt_now_us());
-      if (wt_read_log())
-        fprintf(stderr,
-                "[wt] read %ld B rv=%d hs=%d closing=%d draining=%d\n",
-                (long)nread, rv,
-                ngtcp2_conn_get_handshake_completed(c->qc) != 0,
-                ngtcp2_conn_in_closing_period(c->qc) != 0,
-                ngtcp2_conn_in_draining_period(c->qc) != 0);
-      if (rv != 0 && rv != NGTCP2_ERR_DRAINING) {
-        fprintf(stderr, "[wt] read pkt: %s\n", ngtcp2_strerror(rv));
-        wt_signal_connect_error(c, rv);
-        wt_conn_reset(c);
-        break;
-      }
-    }
-    if (!c->used) continue;
-
-    /* Retransmission / keep-alive packets.  `write_pkt` runs on every pump,
-     * not only when a timer expired: a Retry makes the client resend the
-     * Initial with the server's token at once, and `ngtcp2_conn_get_expiry`
-     * did not report that.  Measured 2026-12-04: the server's only reply was
-     * a 113 B Retry from :62090 (pcap: `f0` long header, kind 3, our SCID as
-     * DCID, a 20 B server SCID and a 62 B token) and nothing was sent back
-     * after it. */
-    if (ngtcp2_conn_get_expiry(c->qc) <= (ngtcp2_tstamp)wt_now_us())
-      ngtcp2_conn_handle_expiry(c->qc, (ngtcp2_tstamp)wt_now_us());
-    ngtcp2_ssize nwrite = ngtcp2_conn_write_pkt(
-        c->qc, &c->qpath, NULL, c->pkt, sizeof c->pkt,
-        (ngtcp2_tstamp)wt_now_us());
-    if (nwrite > 0) wt_send_packet(c, c->pkt, (size_t)nwrite);
-    if (c->handshake_done && !c->connect_opened && !c->connect_sent &&
-        c->h3)
-      wt_open_h3_connect(c);
-    wt_flush_pending(c);
-    if (c->stats_interval_ms && c->handshake_done &&
-        wt_now_ns() >= c->next_stats_ns) {
-      c->next_stats_ns =
-          wt_now_ns() + (int64_t)c->stats_interval_ms * 1000000LL;
-      ngtcp2_conn_info info;
-      memset(&info, 0, sizeof info);
-      ngtcp2_conn_get_conn_info(c->qc, &info);
-      const f64 v[16] = {
-          (f64)info.smoothed_rtt / 1e6, (f64)info.min_rtt / 1e6,
-          (f64)info.rttvar / 1e6,        -1.0,
-          (f64)info.pkt_sent,            (f64)info.bytes_sent,
-          -1.0,                          (f64)info.pkt_recv,
-          (f64)info.bytes_recv,          (f64)info.pkt_lost,
-          (f64)info.bytes_lost,          (f64)c->dropped,
-          -1.0,                          -1.0,
-          -1.0,                          -1.0,
-      };
-      static int logged;
-      if (!logged) {
-        logged = 1;
-        fprintf(stderr, "[wt] stats rtt=%.1fms min=%.1fms sent=%llu recv=%llu\n",
-                v[0], v[1], (unsigned long long)info.pkt_sent,
-                (unsigned long long)info.pkt_recv);
-      }
-      wt_stats_signal(c, v);
-    }
+    /* A session that is up belongs to the network thread. */
+    if (g_wt_net_running && c->net_ready) continue;
+    wt_service_conn(c);
   }
   if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
 #else
