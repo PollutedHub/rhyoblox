@@ -49,38 +49,47 @@ if (-not $Cookie) {
 }
 
 # --- update check ----------------------------------------------------------
+# Use a HEAD on the download URL (no GitHub API -> no 60/hr rate limit, no 403).
+# The release URL redirects to the asset store; its ETag/Last-Modified changes
+# whenever the bundle is rebuilt, so it is our version marker.
+$url = "https://github.com/$Repo/releases/download/latest/$ZipName"
 $remoteVer = $null
 $needUpdate = $true
+
 if ($NoUpdate -and (Test-Path $Exe)) {
   $needUpdate = $false
 } else {
   try {
-    $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/tags/latest" `
+    $head = Invoke-WebRequest -Uri $url -Method Head -MaximumRedirection 5 -UseBasicParsing `
       -Headers @{ "User-Agent" = "rhyoblox-launcher" }
-    $asset = $rel.assets | Where-Object { $_.name -eq $ZipName } | Select-Object -First 1
-    $remoteVer = if ($asset) { $asset.updated_at } else { $rel.published_at }
-    $localVer  = if (Test-Path $VerFile) { (Get-Content $VerFile -Raw).Trim() } else { "" }
+    $remoteVer = $head.Headers["ETag"]
+    if (-not $remoteVer) { $remoteVer = $head.Headers["Last-Modified"] }
+    if (-not $remoteVer) { $remoteVer = $head.Headers["Content-Length"] }
+  } catch {
+    $remoteVer = $null
+  }
+
+  $localVer = if (Test-Path $VerFile) { (Get-Content $VerFile -Raw).Trim() } else { "" }
+
+  if ($remoteVer) {
     if (($remoteVer -eq $localVer) -and (Test-Path $Exe)) {
       $needUpdate = $false
       Write-Host "rhyoblox is up to date." -ForegroundColor Green
     } else {
       Write-Host "New build available - updating..." -ForegroundColor Cyan
     }
-  } catch {
-    Write-Host "Update check failed: $($_.Exception.Message)" -ForegroundColor Yellow
-    if (Test-Path $Exe) {
-      Write-Host "Launching the version you already have." -ForegroundColor Yellow
-      $needUpdate = $false
-    } else {
-      throw "No local install and the update check failed. Check your connection."
-    }
+  } elseif (Test-Path $Exe) {
+    Write-Host "Update check unavailable - launching the version you have." -ForegroundColor Yellow
+    $needUpdate = $false
+  } else {
+    Write-Host "Update check unavailable - downloading fresh..." -ForegroundColor Yellow
+    $needUpdate = $true
   }
 }
 
 # --- download + extract ----------------------------------------------------
 if ($needUpdate) {
   $zip = Join-Path $env:TEMP $ZipName
-  $url = "https://github.com/$Repo/releases/download/latest/$ZipName"
   Write-Host "Downloading $url" -ForegroundColor Gray
   Invoke-WebRequest $url -OutFile $zip
   if (Test-Path $AppDir) { Remove-Item $AppDir -Recurse -Force }
