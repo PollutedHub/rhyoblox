@@ -112,19 +112,22 @@ if ($Rollback) {
 
 # --- download + extract ----------------------------------------------------
 if ($needUpdate) {
-  $zip = Join-Path $Root "$ZipName.part"
-  if (Test-Path $zip) { Remove-Item $zip -Force }
+  # Download to .part, then rename: Expand-Archive only accepts a .zip name.
+  $part = Join-Path $Root "$ZipName.part"
+  $zip = Join-Path $Root $ZipName
+  foreach ($f in @($part, $zip)) { if (Test-Path $f) { Remove-Item $f -Force } }
   Write-Host "Downloading the new build..." -ForegroundColor Gray
   $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
   $ok = $false
   try {
     if ($curl) {
-      & $curl.Source -L --fail --retry 3 --progress-bar -o $zip $url
+      & $curl.Source -L --fail --retry 3 --progress-bar -o $part $url
       $ok = ($LASTEXITCODE -eq 0)
     } else {
-      Invoke-WebRequest $url -OutFile $zip -UseBasicParsing
+      Invoke-WebRequest $url -OutFile $part -UseBasicParsing
       $ok = $true
     }
+    if ($ok) { Move-Item $part $zip -Force }
   } catch { $ok = $false }
 
   # Unpack next to the working copy; only a complete bundle replaces it.
@@ -148,7 +151,9 @@ if ($needUpdate) {
       }
     }
   }
-  if (Test-Path $zip) { Remove-Item $zip -Force -ErrorAction SilentlyContinue }
+  foreach ($f in @($part, $zip)) {
+    if (Test-Path $f) { Remove-Item $f -Force -ErrorAction SilentlyContinue }
+  }
   if (Test-Path $NewDir) { Remove-Item $NewDir -Recurse -Force -ErrorAction SilentlyContinue }
 
   if ($swapped) {

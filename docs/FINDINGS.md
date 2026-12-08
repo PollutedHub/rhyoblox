@@ -56,7 +56,7 @@ produced both traps. **Status: open until a run on the new build.**
 Launcher (`scripts/rhyoblox.ps1`): downloads with `curl.exe` (PowerShell
 5.1's `Invoke-WebRequest` progress bar makes a 150 MB download take minutes;
 `$ProgressPreference` is now off for the fallback), unpacks into `app-new`
-and swaps only a complete bundle (previous build kept in `app-prev`,
+(downloaded as `.zip.part`, renamed to `.zip` before unpacking: `Expand-Archive` rejects any other extension, measured 2026-12-08 on the first run of this launcher) and swaps only a complete bundle (previous build kept in `app-prev`,
 `-Rollback` runs it), restores the old build if a swap fails half way, copies
 the bundled `rhyoblox.ps1`/`.bat` over the installed ones so the launcher
 updates itself, and keeps the newest 10 run logs in `logs\` (`last-run.log`
