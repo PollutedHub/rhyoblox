@@ -945,17 +945,17 @@ void* webgpu_instance_handle(void) {
  * index becomes a bad `this` pointer and its vtable call traps. */
 u32 webgpu_device_handle(void) {
 #if defined(WEBLOX_HAVE_DAWN)
-  if (!g_ready || !weblox_instance) return 0;
+  if (!g_ready || !weblox_current_instance()) return 0;
   if (!g_preinit_device) {
-    const u32 q = w2c_WebClient_emwgpuCreateQueue(weblox_instance, 0);
-    const u32 d = w2c_WebClient_emwgpuCreateDevice(weblox_instance, 0, q);
+    const u32 q = w2c_WebClient_emwgpuCreateQueue(weblox_current_instance(), 0);
+    const u32 d = w2c_WebClient_emwgpuCreateDevice(weblox_current_instance(), 0, q);
     if (!d) return 0;
     g_preinit_device = d;
     if (q) gpu_put(g_queue, q);
     gpu_put(g_device, d);
-    w2c_WebClient_wgpuDeviceAddRef(weblox_instance, d);
+    w2c_WebClient_wgpuDeviceAddRef(weblox_current_instance(), d);
   }
-  w2c_WebClient_wgpuDeviceAddRef(weblox_instance, g_preinit_device);
+  w2c_WebClient_wgpuDeviceAddRef(weblox_current_instance(), g_preinit_device);
   return g_preinit_device;
 #else
   return 0;
@@ -1090,10 +1090,11 @@ static void on_buffer_map(WGPUMapAsyncStatus status, WGPUStringView message,
 #endif
 
 static void gpu_unmap_guest_copies(u32 buffer) {
-  if (!weblox_instance) return;
+  w2c_WebClient* inst = weblox_current_instance();
+  if (!inst) return;
   for (unsigned i = 0; i < g_map_count;) {
     if (g_maps[i].buffer == buffer) {
-      w2c_WebClient_free(weblox_instance, g_maps[i].guest);
+      w2c_WebClient_free(inst, g_maps[i].guest);
       g_maps[i] = g_maps[--g_map_count];
     } else {
       ++i;
@@ -1102,7 +1103,7 @@ static void gpu_unmap_guest_copies(u32 buffer) {
 }
 
 static u32 gpu_get_const_mapped_range(u32 handle, u32 offset, u32 size) {
-  if (!weblox_instance) return 0;
+  if (!weblox_current_instance()) return 0;
   WGPUBuffer b = (WGPUBuffer)gpu_get(handle);
   if (!b) return 0;
   size_t map_size = (size == 0xFFFFFFFFu) ? WGPU_WHOLE_MAP_SIZE : (size_t)size;
@@ -1118,11 +1119,12 @@ static u32 gpu_get_const_mapped_range(u32 handle, u32 offset, u32 size) {
     gpu_log_once("BufferGetConstMappedRange (bad size)");
     return 0;
   }
-  u32 guest = w2c_WebClient_malloc(weblox_instance, (u32)len);
+  w2c_WebClient* inst = weblox_current_instance();
+  u32 guest = inst ? w2c_WebClient_malloc(inst, (u32)len) : 0;
   if (!guest) return 0;
   unsigned char* dst = guest_ptr(guest, len);
   if (!dst) {
-    w2c_WebClient_free(weblox_instance, guest);
+    w2c_WebClient_free(inst, guest);
     return 0;
   }
   memcpy(dst, src, len);
@@ -1132,7 +1134,7 @@ static u32 gpu_get_const_mapped_range(u32 handle, u32 offset, u32 size) {
     ++g_map_count;
   } else {
     gpu_log_once("buffer map table full");
-    w2c_WebClient_free(weblox_instance, guest);
+    w2c_WebClient_free(inst, guest);
     return 0;
   }
   return guest;
@@ -1146,7 +1148,7 @@ typedef u32 (*gpu_wrap_fn)(w2c_WebClient*, u32);
 
 static u32 gpu_wrapped(void* object, gpu_wrap_fn wrap) {
   u32 key = 0;
-  if (object && weblox_instance) key = wrap(weblox_instance, 0);
+  if (object && weblox_current_instance()) key = wrap(weblox_current_instance(), 0);
   if (!object || !key) {
     /* Never fall back to a dense host index here: the engine stores this as
      * a WGPU object pointer and later makes indirect calls through it. */
@@ -1183,8 +1185,8 @@ static u32 gpu_wrapped_at(void* object, gpu_wrap_fn wrap, u32 want, int engine) 
 
 static u32 gpu_engine_handle(u32 want, gpu_wrap_fn wrap) {
   if (want) return want;
-  if (!weblox_instance) return 0;
-  return wrap(weblox_instance, 0);
+  if (!weblox_current_instance()) return 0;
+  return wrap(weblox_current_instance(), 0);
 }
 
 /* Creation helpers shared by the wgpu* (host-allocated handle) and emwgpu*
@@ -1902,9 +1904,9 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
 #if defined(WGPU_STRLEN)
     WGPUBuffer b = (WGPUBuffer)gpu_get(a0);
     if (!b) {
-      if (weblox_instance)
+      if (weblox_current_instance())
         w2c_WebClient_emwgpuOnMapAsyncCompleted(
-            weblox_instance, (f64)args[1], (u32)WGPUMapAsyncStatus_Error, 0);
+            weblox_current_instance(), (f64)args[1], (u32)WGPUMapAsyncStatus_Error, 0);
       return 0;
     }
     g_map_done = 0;
@@ -1922,8 +1924,8 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     }
     u32 status = g_map_done ? (u32)g_map_status
                             : (u32)WGPUMapAsyncStatus_Error;
-    if (weblox_instance)
-      w2c_WebClient_emwgpuOnMapAsyncCompleted(weblox_instance, (f64)args[1],
+    if (weblox_current_instance())
+      w2c_WebClient_emwgpuOnMapAsyncCompleted(weblox_current_instance(), (f64)args[1],
                                               status, 0);
     return 0;
 #else
@@ -1947,9 +1949,9 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
         memcpy(p + 8, &zero, 4);
       }
     }
-    if (weblox_instance)
+    if (weblox_current_instance())
       w2c_WebClient_emwgpuOnCompilationInfoCompleted(
-          weblox_instance, (f64)(u64)args[1], 1, a2);
+          weblox_current_instance(), (f64)(u64)args[1], 1, a2);
     return 0;
   }
   if (!strcmp(n, "GetPreferredFormat")) return 27; /* bgra8unorm */

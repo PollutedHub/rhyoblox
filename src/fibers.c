@@ -536,6 +536,8 @@ w2c_WebClient* weblox_fiber_instance(void) {
   return g_ft.inst ? g_ft.inst : weblox_instance;
 }
 
+w2c_WebClient* weblox_current_instance(void) { return weblox_fiber_instance(); }
+
 int weblox_fiber_on_main_thread(void) {
   return g_ft.initialized && SDL_GetThreadID(NULL) == g_ft.main_thread;
 }

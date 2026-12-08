@@ -124,6 +124,11 @@ static int SDLCALL worker_main(void* param) {
   {
     weblox_runtime_state saved;
     weblox_runtime_capture(&saved);
+    wasm_rt_trap_t init_trap = wasm_rt_impl_try();
+    if (init_trap != WASM_RT_TRAP_NONE)
+      fprintf(stderr, "[thread] worker init trapped: %s\n",
+              wasm_rt_strerror(init_trap));
+    else {
     // `cmd:2` in WebClient.js calls
     // `sn(ptr,0,0,1,0,0)`: isMainThread=0, isRuntime=0, canWait=1.
     // isRuntime=1 made every worker report itself as the main runtime
@@ -132,6 +137,7 @@ static int SDLCALL worker_main(void* param) {
     w2c_WebClient_0x5Femscripten_thread_init(&w->inst, w->pthread_ptr, 0u, 0u,
                                               1u, 0u, 0u);
     w2c_WebClient_0x5Femscripten_tls_init(&w->inst);
+    }
     weblox_runtime_restore(&saved);
   }
   // WC_TLS_LOG: does the guest's own pthread_self() see this worker's TCB?

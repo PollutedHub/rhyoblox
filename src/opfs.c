@@ -47,7 +47,7 @@ static unsigned char* load(const char* name, size_t* len) {
 }
 
 static u32 malloc_copy(const unsigned char* data, size_t len, u32 out_len) {
-  w2c_WebClient* inst = weblox_instance;
+  w2c_WebClient* inst = weblox_current_instance();
   if (!inst || len > 0xffffffffu) { guest_put_u32(out_len, 0); return 0; }
   u32 ptr = w2c_WebClient_malloc(inst, (u32)(len ? len : 1));
   if (!ptr || !data) { guest_put_u32(out_len, 0); return 0; }
@@ -60,7 +60,7 @@ static u32 malloc_copy(const unsigned char* data, size_t len, u32 out_len) {
 
 /* Guest-side allocation that is not tied to an out-length parameter. */
 static u32 alloc_guest(const void* data, size_t len, int nul) {
-  w2c_WebClient* inst = weblox_instance;
+  w2c_WebClient* inst = weblox_current_instance();
   if (!inst || !data) return 0;
   u32 ptr = w2c_WebClient_malloc(inst, (u32)(len + (nul ? 1u : 0u)));
   if (!ptr) return 0;
@@ -384,7 +384,8 @@ void w2c_env_rbx_opfs_close(struct w2c_env* env, u32 p) {
 
 void w2c_env_rbx_opfs_free(struct w2c_env* env, u32 p) {
   (void)env;
-  if (weblox_instance && p) w2c_WebClient_free(weblox_instance, p);
+  w2c_WebClient* inst = weblox_current_instance();
+  if (inst && p) w2c_WebClient_free(inst, p);
 }
 
 void w2c_env_rbx_opfs_install_helpers(struct w2c_env* env, u32 a, u32 b,

@@ -11,6 +11,14 @@ extern struct w2c_wasi__snapshot__preview1 g_wasi;
 extern w2c_WebClient* weblox_instance;
 
 void* weblox_mem_base(void);
+
+/* The engine instance that belongs to the calling thread.  Every thread
+ * (main and each worker) has its own w2c_WebClient: its own shadow-stack
+ * pointer, TLS base and allocator thread state.  Host code that calls into
+ * the guest - malloc/free above all - must use this one, never the global
+ * `weblox_instance` (which is main's) from a worker: that runs on main's
+ * guest stack while main is using it and corrupts it (2026-12-08). */
+w2c_WebClient* weblox_current_instance(void);
 uint64_t weblox_mem_size(void);
 
 // WebClient.js starts with lastPointerType = "mouse" and updates it on every

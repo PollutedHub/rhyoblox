@@ -5,6 +5,12 @@
 // that links the archive must not be required to define it.
 w2c_WebClient* weblox_instance;
 
+#ifndef WEBLOX_HAVE_SDL3
+/* No fibers/workers without SDL3: main is the only thread with an instance.
+ * With SDL3 this lives in fibers.c and returns the thread's own instance. */
+w2c_WebClient* weblox_current_instance(void) { return weblox_instance; }
+#endif
+
 void* weblox_mem_base(void) { return (void*)g_mem.data; }
 
 uint64_t weblox_mem_size(void) { return g_mem.size; }

@@ -1662,8 +1662,11 @@ static int http_finish_jobs(w2c_WebClient* inst) {
         long code = job->code;
         if (job->rc != CURLE_OK && !job->out.data) code = 0;
         u32 data = 0;
-        if (job->out.data && job->out.len && weblox_instance) {
-          data = w2c_WebClient_malloc(weblox_instance, (u32)job->out.len);
+        /* This runs on the thread that filed the fetch (usually the engine's
+         * HTTP worker): allocate with that thread's instance, not main's. */
+        w2c_WebClient* owner = inst ? inst : weblox_current_instance();
+        if (job->out.data && job->out.len && owner) {
+          data = w2c_WebClient_malloc(owner, (u32)job->out.len);
           if (data) {
             unsigned char* dst = guest_ptr(data, job->out.len);
             if (dst)

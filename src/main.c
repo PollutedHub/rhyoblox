@@ -4,6 +4,7 @@
 #include "host.h"
 
 #include "asm_const.h"
+#include "wasm-rt-impl.h"
 #include "crash_report.h"
 #include "prepare.h"
 #include "window.h"
@@ -45,12 +46,69 @@ void weblox_wasm_trap_notify(int code) {
   ++reports;
   fprintf(stderr, "[trap] code=%d %s\n", code,
           wasm_rt_strerror((wasm_rt_trap_t)code));
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+  /* The runtime is about to longjmp to g_wasm_rt_jmp_buf.  If no live frame
+   * installed it (a guard that returned without restoring the caller's
+   * buffer), RtlUnwind kills the process with STATUS_BAD_STACK.  Say so
+   * first: _JUMP_BUFFER.Rsp (offset 16) must lie between this frame and the
+   * thread's stack base, i.e. belong to a frame that is still live. */
+  {
+    const unsigned char* jb = (const unsigned char*)&g_wasm_rt_jmp_buf.buffer;
+    unsigned long long target_rsp = 0;
+    memcpy(&target_rsp, jb + 16, sizeof target_rsp);
+    const unsigned long long here = (unsigned long long)(uintptr_t)&target_rsp;
+    const NT_TIB* tib = (const NT_TIB*)NtCurrentTeb();
+    const unsigned long long base = (unsigned long long)(uintptr_t)tib->StackBase;
+    if (!g_wasm_rt_jmp_buf.initialized || target_rsp < here || target_rsp >= base)
+      fprintf(stderr,
+              "[trap] WARNING: no live trap handler on this thread (target "
+              "rsp=0x%llx, here=0x%llx, stack base=0x%llx); the unwind will "
+              "fail with 0xC0000028\n",
+              target_rsp, here, base);
+  }
+#endif
 #ifdef WEBLOX_IMPORT_TRACE
   extern void weblox_import_trace_dump(void);
   weblox_import_trace_dump();
 #endif
   fflush(stderr);
 }
+
+/* Host pumps call engine callbacks (input events, WebGPU completions, audio,
+ * fetch completions, WebTransport).  The page runs each of those as its own
+ * task: an exception in one is reported and the event loop goes on.  Without
+ * a try here, a trap inside one longjmps to whatever trap buffer was left
+ * installed by an earlier, already-returned call: on Windows RtlUnwind
+ * rejects that with STATUS_BAD_STACK (0xC0000028) and the process dies
+ * (crash report of 2026-12-08 21:47).  Each pump now has its own guard. */
+#ifdef WEBLOX_HAVE_SDL3
+static w2c_WebClient* g_pump_inst;
+static void pump_window(void) { weblox_window_pump(); }
+static void pump_webgpu(void) { webgpu_pump(); }
+static void pump_audio(void) { weblox_audio_service(g_pump_inst); }
+#ifdef WEBLOX_USE_HTTP
+static void pump_http(void) { weblox_http_pump(g_pump_inst); }
+#endif
+static void pump_wt(void) { wt_pump(); }
+
+static void guarded_pump(const char* what, void (*fn)(void)) {
+  weblox_runtime_state saved;
+  weblox_runtime_capture(&saved);
+  wasm_rt_trap_t trap = wasm_rt_impl_try();
+  if (trap == WASM_RT_TRAP_NONE) {
+    fn();
+  } else {
+    static unsigned reports;
+    if (reports++ < 32)
+      fprintf(stderr, "[main] %s pump trapped: %s (continuing)\n", what,
+              wasm_rt_strerror(trap));
+  }
+  weblox_runtime_restore(&saved);
+}
+#define GUARDED_PUMP(what, fn) guarded_pump(what, fn)
+#else
+#define GUARDED_PUMP(what, fn) fn()
+#endif
 
 // g_mem, g_env and g_wasi are defined by the generated stubs.c;
 // weblox_instance lives in mem.c, with the rest of the shared host state, so a
@@ -588,17 +646,20 @@ int main(int argc, char** argv) {
   while (run_turns > 0 ? turns < run_turns
                        : (deadline == 0 || wall_ms() < deadline)) {
     const long long p_start = now_ns();
-    weblox_window_pump();
-    webgpu_pump();
+#ifdef WEBLOX_HAVE_SDL3
+    g_pump_inst = &inst;
+#endif
+    GUARDED_PUMP("window", pump_window);
+    GUARDED_PUMP("webgpu", pump_webgpu);
     const long long p_pump = now_ns();
     // The engine's rAF turn and any deferred callbacks run here.
     const int ran = weblox_deferred_pump(&inst);
-    if (!g_no_audio) weblox_audio_service(&inst);
+    if (!g_no_audio) GUARDED_PUMP("audio", pump_audio);
     const long long p_engine = now_ns();
 #ifdef WEBLOX_USE_HTTP
-    weblox_http_pump(&inst);
+    GUARDED_PUMP("http", pump_http);
 #endif
-    wt_pump();
+    GUARDED_PUMP("webtransport", pump_wt);
     if (capture_path && *capture_path && capture_every > 0 && turns > 0 &&
         turns % capture_every == 0) {
       char cap[1024];

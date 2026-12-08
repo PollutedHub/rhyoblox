@@ -12,14 +12,24 @@
 #   powershell -ExecutionPolicy Bypass -File rhyoblox.ps1 -PlaceId 189707
 #   powershell -ExecutionPolicy Bypass -File rhyoblox.ps1 -NoUpdate       # skip the update check
 #   powershell -ExecutionPolicy Bypass -File rhyoblox.ps1 -Cookie "_|WARNING..."
+#   powershell -ExecutionPolicy Bypass -File rhyoblox.ps1 -Rollback       # run the previous build
+#
+# Updates are downloaded beside the working copy and only swapped in once they
+# unpack cleanly; the build they replace is kept in app-prev for -Rollback.
+# The launcher updates itself from each new build. Logs of the last 10 runs are
+# kept in logs\ (last-run.log is always the newest).
 
 param(
   [string]$PlaceId = "72858262610964",
   [string]$Cookie,
-  [switch]$NoUpdate
+  [switch]$NoUpdate,
+  [switch]$Rollback
 )
 
 $ErrorActionPreference = "Stop"
+# Windows PowerShell 5.1 redraws its progress bar for every chunk, which makes
+# a 150 MB Invoke-WebRequest take many minutes. curl.exe does the download.
+$ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Repo       = "PollutedHub/rhyoblox"
@@ -27,6 +37,9 @@ $Root       = Join-Path $env:USERPROFILE "rhyoblox"
 $AppDir     = Join-Path $Root "app"
 $ExeDir     = Join-Path $AppDir "rhyoblox-windows-x64"
 $Exe        = Join-Path $ExeDir "rhyoblox.exe"
+$PrevDir    = Join-Path $Root "app-prev"
+$NewDir     = Join-Path $Root "app-new"
+$LogDir     = Join-Path $Root "logs"
 $VerFile    = Join-Path $Root ".release-version"
 $CookieFile = Join-Path $Root "cookie.txt"
 $ZipName    = "rhyoblox-windows-x64.zip"
@@ -57,7 +70,13 @@ $verUrl = "https://github.com/$Repo/releases/download/latest/build-id.txt"
 $remoteVer = $null
 $needUpdate = $true
 
-if ($NoUpdate -and (Test-Path $Exe)) {
+if ($Rollback) {
+  $prevExe = Join-Path $PrevDir "rhyoblox-windows-x64\rhyoblox.exe"
+  if (-not (Test-Path $prevExe)) { throw "No previous build to roll back to ($prevExe)" }
+  Write-Host "Running the previous build (rollback)." -ForegroundColor Yellow
+  $Exe = $prevExe
+  $needUpdate = $false
+} elseif ($NoUpdate -and (Test-Path $Exe)) {
   $needUpdate = $false
 } else {
   try {
@@ -93,15 +112,66 @@ if ($NoUpdate -and (Test-Path $Exe)) {
 
 # --- download + extract ----------------------------------------------------
 if ($needUpdate) {
-  $zip = Join-Path $env:TEMP $ZipName
-  Write-Host "Downloading $url" -ForegroundColor Gray
-  Invoke-WebRequest $url -OutFile $zip
-  if (Test-Path $AppDir) { Remove-Item $AppDir -Recurse -Force }
-  New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
-  Expand-Archive $zip -DestinationPath $AppDir -Force
-  Remove-Item $zip -Force
-  if ($remoteVer) { Set-Content -Path $VerFile -Value $remoteVer }
-  Write-Host "Updated." -ForegroundColor Green
+  $zip = Join-Path $Root "$ZipName.part"
+  if (Test-Path $zip) { Remove-Item $zip -Force }
+  Write-Host "Downloading the new build..." -ForegroundColor Gray
+  $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+  $ok = $false
+  try {
+    if ($curl) {
+      & $curl.Source -L --fail --retry 3 --progress-bar -o $zip $url
+      $ok = ($LASTEXITCODE -eq 0)
+    } else {
+      Invoke-WebRequest $url -OutFile $zip -UseBasicParsing
+      $ok = $true
+    }
+  } catch { $ok = $false }
+
+  # Unpack next to the working copy; only a complete bundle replaces it.
+  $swapped = $false
+  if ($ok -and (Test-Path $zip)) {
+    try {
+      if (Test-Path $NewDir) { Remove-Item $NewDir -Recurse -Force }
+      New-Item -ItemType Directory -Force -Path $NewDir | Out-Null
+      Expand-Archive $zip -DestinationPath $NewDir -Force
+      if (Test-Path (Join-Path $NewDir "rhyoblox-windows-x64\rhyoblox.exe")) {
+        if (Test-Path $PrevDir) { Remove-Item $PrevDir -Recurse -Force }
+        if (Test-Path $AppDir) { Move-Item $AppDir $PrevDir }
+        Move-Item $NewDir $AppDir
+        $swapped = $true
+      }
+    } catch {
+      Write-Host "Unpacking failed: $($_.Exception.Message)" -ForegroundColor Yellow
+      # Put the working build back if the swap got half way.
+      if (-not (Test-Path $AppDir) -and (Test-Path $PrevDir)) {
+        Move-Item $PrevDir $AppDir -ErrorAction SilentlyContinue
+      }
+    }
+  }
+  if (Test-Path $zip) { Remove-Item $zip -Force -ErrorAction SilentlyContinue }
+  if (Test-Path $NewDir) { Remove-Item $NewDir -Recurse -Force -ErrorAction SilentlyContinue }
+
+  if ($swapped) {
+    if ($remoteVer) { Set-Content -Path $VerFile -Value $remoteVer }
+    $short = if ($remoteVer) { $remoteVer.Substring(0, [Math]::Min(7, $remoteVer.Length)) } else { "?" }
+    Write-Host "Updated to build $short. (Previous build kept: run with -Rollback.)" -ForegroundColor Green
+    # Keep the launcher itself current: the bundle carries the newest copy.
+    # PowerShell has already read this script, so replacing it is safe and
+    # takes effect next launch.
+    foreach ($f in @("rhyoblox.ps1", "rhyoblox.bat")) {
+      $src = Join-Path $ExeDir $f
+      $dst = Join-Path $Root $f
+      if ((Test-Path $src) -and ((-not (Test-Path $dst)) -or
+          ((Get-FileHash $src).Hash -ne (Get-FileHash $dst).Hash))) {
+        Copy-Item $src $dst -Force
+        Write-Host "Launcher updated ($f)." -ForegroundColor Green
+      }
+    }
+  } elseif (Test-Path $Exe) {
+    Write-Host "Update failed - launching the build you already have." -ForegroundColor Yellow
+  } else {
+    throw "Download failed and no build is installed yet. Check your connection and run again."
+  }
 }
 
 if (-not (Test-Path $Exe)) { throw "rhyoblox.exe not found at $Exe" }
@@ -109,7 +179,20 @@ if (-not (Test-Path $Exe)) { throw "rhyoblox.exe not found at $Exe" }
 # --- launch ----------------------------------------------------------------
 # The host writes its own log (unbuffered) so a crash never loses the tail the
 # way the console scrollback did. Set WEBLOX_LOG_FILE yourself to move it.
-if (-not $env:WEBLOX_LOG_FILE) { $env:WEBLOX_LOG_FILE = Join-Path $Root "last-run.log" }
+if (-not $env:WEBLOX_LOG_FILE) {
+  # Keep a log per run (the newest 10) so a crash is never overwritten by
+  # the next launch; last-run.log is always the newest one.
+  New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+  $last = Join-Path $Root "last-run.log"
+  if (Test-Path $last) {
+    $stamp = (Get-Item $last).LastWriteTime.ToString("yyyyMMdd-HHmmss")
+    Move-Item $last (Join-Path $LogDir "run-$stamp.log") -Force -ErrorAction SilentlyContinue
+  }
+  Get-ChildItem $LogDir -Filter "run-*.log" -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending | Select-Object -Skip 10 |
+    Remove-Item -Force -ErrorAction SilentlyContinue
+  $env:WEBLOX_LOG_FILE = $last
+}
 Write-Host "Launching rhyoblox - place $PlaceId" -ForegroundColor Cyan
 Write-Host "Log: $env:WEBLOX_LOG_FILE" -ForegroundColor Gray
 $started = Get-Date

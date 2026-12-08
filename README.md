@@ -208,6 +208,10 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- Fetch completions ran guest `malloc` on main's instance from the HTTP
+  worker, corrupting main's guest stack (the "unaligned atomic" freezes);
+  guest calls now use the calling thread's instance, host pumps are
+  trap-guarded, and the launcher updates safely with rollback (2026-12-08).
 - The Windows curl had no zlib, so every gzip response from
   contentdelivery.roblox.com failed with curl error 61 and assets went missing;
   the pinned curl now links a pinned static zlib (2026-12-08).

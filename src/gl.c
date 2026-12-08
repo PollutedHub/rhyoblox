@@ -135,11 +135,13 @@ static void gl_badptr(void) {
 }
 
 static u32 gl_guest_alloc(u32 n) {
-  return weblox_instance ? w2c_WebClient_malloc(weblox_instance, n) : 0;
+  w2c_WebClient* inst = weblox_current_instance();
+  return inst ? w2c_WebClient_malloc(inst, n) : 0;
 }
 
 static void gl_guest_free(u32 p) {
-  if (weblox_instance && p) w2c_WebClient_free(weblox_instance, p);
+  w2c_WebClient* inst = weblox_current_instance();
+  if (inst && p) w2c_WebClient_free(inst, p);
 }
 
 static u32 gl_copy_string(const char* text) {

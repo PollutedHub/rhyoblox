@@ -2,6 +2,66 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Workers allocated guest memory on main's instance; unguarded pumps longjmped to dead frames (2026-12-08)
+
+Two Windows runs on build `739fe7b` (the zlib fix; downloads now 0 failures):
+
+- **Run A, 21:47:18:** native crash report, `code=0xC0000028`
+  (`STATUS_BAD_STACK`) on a worker thread: `RtlUnwindEx` called from the
+  CRT `longjmp` (`VCRUNTIME140.dll+0x11d89`), under host frames, under engine
+  frames, under `BaseThreadInitThunk` - i.e. a wasm trap on a worker's native
+  stack whose `g_wasm_rt_jmp_buf` named a frame that had already returned.
+- **Run B, 21:47:45-21:49:17:** `[trap] code=9 Unaligned atomic memory
+  access` / `[def] main_loop_iteration trapped`, after which no engine turn
+  ran and the window looked frozen until closed. This is the trap
+  `docs/ENGINE.md` (2026-12-02) traced to "host pointers copied into a wasm32
+  slot": guest memory was being corrupted by host code.
+
+Found by reading, not yet confirmed by a run:
+
+1. **Guest calls on the wrong instance.** Each thread has its own
+   `w2c_WebClient` (own `__stack_pointer`, TLS base, allocator thread state).
+   `http_finish_jobs()` runs on the thread that filed the fetch - for assets,
+   the engine's HTTP worker - yet called `w2c_WebClient_malloc(weblox_instance,
+   ...)`, i.e. main's instance (its `inst` parameter was unused; clang warned).
+   Every completed fetch therefore ran guest `malloc` on **main's guest stack
+   from the worker** while main was using it. Same in
+   `weblox_fetch_cache_get()` (every disk-cache hit), `gpu_*mapped_range`,
+   `gl_guest_alloc/free`, `opfs` helpers and the
+   `_emscripten_run_js_on_main_thread_done` notification in `asm_const.c`.
+   New `weblox_current_instance()` (`host.h`; the fiber TLS instance with SDL3,
+   `weblox_instance` without) is used at all of them; `webgpu.c` uses it for
+   every guest call. On main it is the same instance as before.
+2. **Trap buffer left installed.** `websocket.c` `invoke()` did
+   `wasm_rt_impl_try()` and returned without restoring the caller's buffer, so
+   the next trap on main longjmped into its dead frame. It now
+   captures/restores like every other guard.
+3. **Unguarded host pumps.** `main.c` called `weblox_window_pump` (input
+   callbacks), `webgpu_pump`, `weblox_audio_service`, `weblox_http_pump` and
+   `wt_pump` with no trap handler of their own. Each now runs under
+   `guarded_pump()`: a trap is logged as `[main] <pump> pump trapped: ...
+   (continuing)` and the loop goes on, as a page's event loop does after an
+   exception in one task. Worker start-up (`emscripten_thread_init`/
+   `tls_init` in `thread.c`) also has a try now.
+4. **Detector.** `weblox_wasm_trap_notify` (Windows x64) checks that the
+   buffer about to be longjmped to belongs to a live frame
+   (`_JUMP_BUFFER.Rsp` between the current frame and the TEB stack base) and
+   prints `[trap] WARNING: no live trap handler on this thread ...` if not, so
+   any remaining path is named in the log before the crash.
+
+The worker-side path of run A is not identified (no symbols for
+`rhyoblox.exe+0x14f556e3`); fix 1 removes the corruption that most plausibly
+produced both traps. **Status: open until a run on the new build.**
+
+Launcher (`scripts/rhyoblox.ps1`): downloads with `curl.exe` (PowerShell
+5.1's `Invoke-WebRequest` progress bar makes a 150 MB download take minutes;
+`$ProgressPreference` is now off for the fallback), unpacks into `app-new`
+and swaps only a complete bundle (previous build kept in `app-prev`,
+`-Rollback` runs it), restores the old build if a swap fails half way, copies
+the bundled `rhyoblox.ps1`/`.bat` over the installed ones so the launcher
+updates itself, and keeps the newest 10 run logs in `logs\` (`last-run.log`
+is the newest).
+
 ### Windows curl was built without zlib: every gzip CDN response failed with curl error 61 (2026-12-08)
 
 Windows x64 bundle built from `d3aae0f` (first build with the curl-error

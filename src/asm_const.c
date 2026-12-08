@@ -447,7 +447,10 @@ f64 w2c_env_0x5Femscripten_receive_on_main_thread_js(
    * `_emscripten_run_js_on_main_thread_done`; a native call returns at once,
    * so deliver the same notification inline. */
   if (cb_fn) {
-    w2c_WebClient* inst = weblox_instance;
+    /* The JS ran inline on the calling thread (often a worker), so report it
+     * done on that thread's instance; main's would run on main's guest stack
+     * from this thread (2026-12-08). */
+    w2c_WebClient* inst = weblox_current_instance();
     if (inst)
       w2c_WebClient_0x5Femscripten_run_js_on_main_thread_done(inst, cb_fn,
                                                               cb_arg, result);

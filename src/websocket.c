@@ -87,12 +87,20 @@ static u32 invoke(u32 callback, u32 user, u32 event) {
   fprintf(stderr, "[ws] invoke cb=%u g3=%u main=%d\n", callback,
           weblox_instance ? weblox_instance->w2c_g3 : 0,
           weblox_fiber_on_main_thread());
+  /* Install a handler for this call only and put the caller's back after:
+   * leaving this frame's buffer installed (as before) meant the next trap on
+   * the thread longjmped into a frame that had already returned, which
+   * Windows kills with STATUS_BAD_STACK (0xC0000028). */
+  weblox_runtime_state saved;
+  weblox_runtime_capture(&saved);
+  u32 r = 0;
   wasm_rt_trap_t caught = wasm_rt_impl_try();
-  if (caught != WASM_RT_TRAP_NONE) {
+  if (caught == WASM_RT_TRAP_NONE) {
+    r = ((cb_t)fn.func)(fn.module_instance, 0, event, user);
+  } else {
     fprintf(stderr, "[ws] callback trapped: %s\n", wasm_rt_strerror(caught));
-    return 0;
   }
-  u32 r = ((cb_t)fn.func)(fn.module_instance, 0, event, user);
+  weblox_runtime_restore(&saved);
   fflush(stdout);
   return r;
 }

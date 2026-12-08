@@ -126,11 +126,12 @@ int weblox_fetch_cache_get(const char* url, u32* data, u32* len) {
   if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
   long size = ftell(f);
   if (size <= 0 || (uint64_t)size > MAX_FETCH ||
-      fseek(f, 0, SEEK_SET) != 0 || !weblox_instance) {
+      fseek(f, 0, SEEK_SET) != 0 || !weblox_current_instance()) {
     fclose(f);
     return 0;
   }
-  u32 buf = w2c_WebClient_malloc(weblox_instance, (u32)size);
+  w2c_WebClient* inst = weblox_current_instance();  // caller's thread
+  u32 buf = w2c_WebClient_malloc(inst, (u32)size);
   unsigned char* dst = buf ? guest_ptr(buf, (size_t)size) : NULL;
   if (!dst) {
     fclose(f);
@@ -139,7 +140,7 @@ int weblox_fetch_cache_get(const char* url, u32* data, u32* len) {
   const size_t got = fread(dst, 1, (size_t)size, f);
   fclose(f);
   if (got != (size_t)size) {
-    w2c_WebClient_free(weblox_instance, buf);
+    w2c_WebClient_free(inst, buf);
     return 0;
   }
   *data = buf;
