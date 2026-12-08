@@ -1,0 +1,206 @@
+name: release-windows
+
+# Builds rhyoblox.exe for Windows x64 and publishes it to the rolling
+# "latest" GitHub Release on every push to main.
+#
+# The release is always tagged "latest" and replaced in full on each push,
+# so there is always exactly one download link that stays current.
+#
+# Output:
+#   rhyoblox-windows-x64.zip     — extract and run rhyoblox.exe directly
+#   rhyoblox-windows-x64.tar.zst — same content, for tools that prefer zstd
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify engine pin exists (Windows x64)
+        run: |
+          set -euo pipefail
+          val=$(grep '^ENGINE_WINDOWS_STATIC_O3_SHA256=' deps/pins.env | cut -d= -f2 || true)
+          [ -n "$val" ] || { echo "No Windows O3 engine pin in deps/pins.env" >&2; exit 1; }
+          echo "Engine pin: $val"
+
+      - name: Set up Ninja
+        uses: seanmiddleditch/gha-setup-ninja@v5
+        with:
+          version: '1.12.1'
+
+      - name: Verify toolchain (clang-cl + LLD)
+        run: |
+          set -euo pipefail
+          clang-cl --version
+          lld-link --version 2>/dev/null || link --version || true
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DWEBLOX_ENGINE_MODE=prebuilt \
+            -DWEBLOX_ENGINE_OPT=O3 \
+            -DWEBLOX_DAWN_PREBUILT=ON \
+            -DWEBLOX_USE_SYSTEM_DEPS=OFF \
+            -DWEBLOX_SDL3_CONSOLE=OFF \
+            -DWEBLOX_REQUIRE_WEBTRANSPORT=ON \
+            -DCMAKE_INSTALL_PREFIX="$PWD/stage"
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Smoke test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Install
+        run: cmake --install build
+
+      - name: Find VC++ redistributable CRT
+        id: crt
+        run: |
+          set -euo pipefail
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          crt_dir=""
+          if [ -x "$vswhere" ]; then
+            vs=$("$vswhere" -latest -products '*' \
+              -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+              -property installationPath | tr -d '\r')
+            if [ -n "$vs" ]; then
+              crt_dir=$(find "$(cygpath -u "$vs")/VC/Redist/MSVC" \
+                -type d -path '*/x64/Microsoft.VC*.CRT' 2>/dev/null | sort -V | tail -1)
+            fi
+          fi
+          if [ -z "$crt_dir" ]; then
+            crt_dir=$(find "/c/Program Files/Microsoft Visual Studio/2022" \
+              -type d -path '*/x64/Microsoft.VC*.CRT' 2>/dev/null | sort -V | tail -1)
+          fi
+          [ -n "$crt_dir" ] || { echo "VC redist CRT directory not found" >&2; exit 1; }
+          echo "dir=$crt_dir" >> "$GITHUB_OUTPUT"
+          echo "CRT: $crt_dir"
+
+      - name: Package
+        env:
+          CRT_DIR: ${{ steps.crt.outputs.dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/rhyoblox-windows-x64/data
+
+          # Executable
+          cp stage/bin/rhyoblox.exe dist/rhyoblox-windows-x64/
+
+          # Dawn + DirectX compiler DLLs
+          cp stage/bin/webgpu_dawn.dll \
+             stage/bin/dxcompiler.dll \
+             stage/bin/dxil.dll \
+             dist/rhyoblox-windows-x64/ 2>/dev/null || true
+
+          # VC++ runtime (ship with the bundle so it runs on clean Windows)
+          cp "$CRT_DIR/msvcp140.dll" \
+             "$CRT_DIR/msvcp140_atomic_wait.dll" \
+             "$CRT_DIR/vcruntime140.dll" \
+             "$CRT_DIR/vcruntime140_1.dll" \
+             dist/rhyoblox-windows-x64/
+
+          # Asset index
+          cp stage/share/rhyoblox/data/meta.json dist/rhyoblox-windows-x64/data/meta.json
+          cp stage/share/rhyoblox/meta.json       dist/rhyoblox-windows-x64/meta.json
+
+          # Write a quick-start README into the bundle
+          cat > dist/rhyoblox-windows-x64/README.txt <<'README'
+rhyoblox — Roblox WebClient host
+=================================
+
+USAGE
+-----
+rhyoblox.exe --place-id <PLACE_ID> --roblosecurity <COOKIE>
+
+  --place-id N        The numeric place ID to join (e.g. 72858262610964)
+  --roblosecurity V   Your .ROBLOSECURITY cookie value (from browser DevTools)
+  --version           Print build info and exit
+  --help              Show all options
+
+TIPS
+----
+- The window is 1280x720 by default.
+- Settings are auto-fetched from Roblox CDN on startup (fixes Error 256).
+- To skip the fetch: set environment variable WC_SETTINGS_NO_FETCH=1
+  and point WC_SETTINGS at a saved settings JSON file.
+- If you get an MSVCP140.dll error, install the Visual C++ Redistributable
+  from https://aka.ms/vs/17/release/vc_redist.x64.exe
+
+HOW TO GET YOUR COOKIE
+-----------------------
+1. Open Roblox in Chrome/Firefox, log in.
+2. Open DevTools (F12) > Application > Cookies > .roblox.com
+3. Copy the value of ".ROBLOSECURITY"
+4. Paste it after --roblosecurity (keep it secret!)
+
+SOURCE
+------
+https://github.com/PollutedHub/rhyoblox
+README
+
+          # zip (Windows-native, no extra tools needed)
+          cd dist
+          powershell -Command "Compress-Archive -Path rhyoblox-windows-x64 -DestinationPath rhyoblox-windows-x64.zip"
+          cd ..
+
+          # tar.zst (for tooling that prefers it)
+          tar -C dist -cf - rhyoblox-windows-x64 | zstd -T0 -9 -q > dist/rhyoblox-windows-x64.tar.zst
+
+          echo "=== Bundle contents ==="
+          ls -lh dist/rhyoblox-windows-x64/
+          ls -lh dist/rhyoblox-windows-x64.zip dist/rhyoblox-windows-x64.tar.zst
+
+      - name: Create / update latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="latest"
+          TITLE="rhyoblox latest (Windows x64)"
+          BODY="Auto-built from \`main\` @ \`${GITHUB_SHA:0:12}\` — always the most recent build.
+
+**Download**: \`rhyoblox-windows-x64.zip\` — extract and run \`rhyoblox.exe\`
+
+**Usage**:
+\`\`\`
+rhyoblox.exe --place-id 72858262610964 --roblosecurity YOUR_COOKIE
+\`\`\`
+
+Get your cookie from browser DevTools → Application → Cookies → .roblox.com → .ROBLOSECURITY
+
+**PowerShell one-liner install** (extracts to \`%USERPROFILE%\\rhyoblox\`):
+\`\`\`powershell
+iwr https://github.com/$GITHUB_REPOSITORY/releases/download/latest/rhyoblox-windows-x64.zip -OutFile \"\$env:TEMP\\rhyoblox.zip\"; Expand-Archive \"\$env:TEMP\\rhyoblox.zip\" -DestinationPath \"\$env:USERPROFILE\\rhyoblox\" -Force; Write-Host 'Installed to' \$env:USERPROFILE\\rhyoblox\\rhyoblox-windows-x64
+\`\`\`"
+
+          # Delete existing latest tag/release if present, then recreate
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
+          git push origin :refs/tags/"$TAG" 2>/dev/null || true
+
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TITLE" \
+            --notes "$BODY" \
+            --prerelease \
+            dist/rhyoblox-windows-x64.zip \
+            dist/rhyoblox-windows-x64.tar.zst
