@@ -13,6 +13,7 @@
 #   powershell -ExecutionPolicy Bypass -File rhyoblox.ps1 -NoUpdate       # skip the update check
 #   powershell -ExecutionPolicy Bypass -File rhyoblox.ps1 -Cookie "_|WARNING..."
 #   powershell -ExecutionPolicy Bypass -File rhyoblox.ps1 -Rollback       # run the previous build
+#   powershell -ExecutionPolicy Bypass -File rhyoblox.ps1 -NoReport       # do not build report.zip
 #
 # Updates are downloaded beside the working copy and only swapped in once they
 # unpack cleanly; the build they replace is kept in app-prev for -Rollback.
@@ -23,7 +24,8 @@ param(
   [string]$PlaceId = "72858262610964",
   [string]$Cookie,
   [switch]$NoUpdate,
-  [switch]$Rollback
+  [switch]$Rollback,
+  [switch]$NoReport
 )
 
 $ErrorActionPreference = "Stop"
@@ -203,6 +205,7 @@ Write-Host "Log: $env:WEBLOX_LOG_FILE" -ForegroundColor Gray
 $started = Get-Date
 & $Exe --place-id $PlaceId --roblosecurity $Cookie
 $rawExit = $LASTEXITCODE
+$exitHex = "0x{0:X8}" -f [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$(if ($null -ne $rawExit) { $rawExit } else { 0 })), 0)
 
 # --- exit report -----------------------------------------------------------
 # A native crash ends the process with an NTSTATUS code and no message of its
@@ -239,5 +242,45 @@ if ($null -ne $rawExit -and $rawExit -ne 0) {
     Write-Host "Crash report files:" -ForegroundColor Yellow
     $reports | ForEach-Object { Write-Host "  $($_.FullName)" }
   }
-  Write-Host "Send the exit code, last-run.log and any crash-* files." -ForegroundColor Yellow
+}
+
+# --- report.zip --------------------------------------------------------------
+# One file to drag into a chat: this run's log, any crash files it produced,
+# and a summary (build, exit code, Windows version, GPU).
+if (-not $NoReport -and (Test-Path $env:WEBLOX_LOG_FILE)) {
+  try {
+    $logDir = Split-Path -Parent $env:WEBLOX_LOG_FILE
+    $stage = Join-Path $Root "report-staging"
+    $reportZip = Join-Path $Root "report.zip"
+    if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    Copy-Item $env:WEBLOX_LOG_FILE (Join-Path $stage "last-run.log")
+    Get-ChildItem -Path $logDir -Filter "crash-*" -ErrorAction SilentlyContinue |
+      Where-Object { $_.LastWriteTime -ge $started } |
+      ForEach-Object { Copy-Item $_.FullName $stage }
+    $build = if (Test-Path $VerFile) { (Get-Content $VerFile -Raw).Trim() } else { "unknown" }
+    $os = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue)
+    $gpu = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+      Select-Object -ExpandProperty Name) -join ", "
+    $ramGb = if ($os) { [math]::Round($os.TotalVisibleMemorySize / 1MB, 1) } else { "?" }
+    @(
+      "build:      $build",
+      "rollback:   $Rollback",
+      "place:      $PlaceId",
+      "started:    $started",
+      "ran for:    $([int]((Get-Date) - $started).TotalSeconds) s",
+      "exit code:  $exitHex",
+      "windows:    $(if ($os) { $os.Caption + ' ' + $os.Version } else { '?' })",
+      "ram:        $ramGb GB",
+      "gpu:        $gpu"
+    ) | Set-Content (Join-Path $stage "summary.txt")
+    if (Test-Path $reportZip) { Remove-Item $reportZip -Force }
+    Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $reportZip -Force
+    Remove-Item $stage -Recurse -Force
+    Write-Host ""
+    Write-Host "Report ready: $reportZip  (drag this one file into the chat)" -ForegroundColor Cyan
+    Start-Process explorer.exe "/select,`"$reportZip`""
+  } catch {
+    Write-Host "Could not build report.zip: $($_.Exception.Message)" -ForegroundColor Yellow
+  }
 }

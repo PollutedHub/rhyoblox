@@ -184,7 +184,7 @@ void weblox_fetch_cache_put(const char* url, const void* bytes, size_t len,
 u32 w2c_env_js_fetch_file(struct w2c_env* env, u32 urlp, u32 dst, u32 want) {
   (void)env;
   const char* url = guest_str(urlp);
-  fprintf(stderr, "[fetch] js_fetch_file %s want=%u\n",
+  if (weblox_trace()) fprintf(stderr, "[fetch] js_fetch_file %s want=%u\n",
           (url && *url) ? url : "(null)", want);
   if (!url || !*url) return (u32)-1;
   if (!strncmp(url, "data:", 5) || !strncmp(url, "rbxthumb://", 11))
@@ -224,7 +224,7 @@ u32 w2c_env_js_fetch_file(struct w2c_env* env, u32 urlp, u32 dst, u32 want) {
   if (rel && *++rel && resolve_url_path(rel, path, sizeof path)) {
     int local = read_local(path, dst, want);
     if (local == 0) {
-      fprintf(stderr, "[fetch] local hit %s want=%u\n", path, want);
+      if (weblox_trace()) fprintf(stderr, "[fetch] local hit %s want=%u\n", path, want);
       return 0;
     }
     /* A mirrored file whose size no longer matches is stale, not fatal: drop

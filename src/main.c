@@ -32,6 +32,10 @@ static int g_no_audio;
 
 #ifdef _WIN32
 #include <windows.h>
+#ifndef PSAPI_VERSION
+#define PSAPI_VERSION 2 /* K32GetProcessMemoryInfo from kernel32: no psapi.lib */
+#endif
+#include <psapi.h>
 #endif
 
 /* The vendored WABT runtime calls this from the top of wasm_rt_trap (see
@@ -40,8 +44,15 @@ static int g_no_audio;
  * the trap, the engine has usually called more imports.  The symbol is weak
  * in the runtime, so a prebuilt archive built before this hook existed simply
  * never calls it. */
+static volatile long g_trap_count;  /* every wasm trap, for [health] */
+
 void weblox_wasm_trap_notify(int code) {
   static unsigned reports;
+#ifdef _WIN32
+  InterlockedIncrement(&g_trap_count);
+#else
+  __atomic_add_fetch(&g_trap_count, 1, __ATOMIC_RELAXED);
+#endif
   if (reports >= 16) return;
   ++reports;
   fprintf(stderr, "[trap] code=%d %s\n", code,
@@ -72,6 +83,84 @@ void weblox_wasm_trap_notify(int code) {
   weblox_import_trace_dump();
 #endif
   fflush(stderr);
+}
+
+/* ---- [health]: one summary line every 10 s ------------------------------
+ * Frame pacing, GPU object churn, memory and network totals in one place, so
+ * a log shows the trend that led up to a stutter, freeze or crash. */
+static long long g_health_gap_max_ns;
+static unsigned g_health_frames, g_health_hitches, g_health_freezes;
+static long long g_health_gap_sum_ns;
+
+static void health_note_frame(long long gap_ns) {
+  ++g_health_frames;
+  g_health_gap_sum_ns += gap_ns;
+  if (gap_ns > g_health_gap_max_ns) g_health_gap_max_ns = gap_ns;
+  if (gap_ns > 50000000LL) ++g_health_hitches;    /* > 50 ms: visible hitch */
+  if (gap_ns > 250000000LL) ++g_health_freezes;   /* > 250 ms: a freeze */
+}
+
+static void health_memory(double* ws_gb, double* commit_gb, double* sys_free_gb) {
+  *ws_gb = *commit_gb = *sys_free_gb = -1.0;
+#ifdef _WIN32
+  PROCESS_MEMORY_COUNTERS_EX pmc;
+  memset(&pmc, 0, sizeof pmc);
+  pmc.cb = sizeof pmc;
+  if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc,
+                           sizeof pmc)) {
+    *ws_gb = (double)pmc.WorkingSetSize / 1073741824.0;
+    *commit_gb = (double)pmc.PrivateUsage / 1073741824.0;
+  }
+  MEMORYSTATUSEX ms;
+  memset(&ms, 0, sizeof ms);
+  ms.dwLength = sizeof ms;
+  if (GlobalMemoryStatusEx(&ms))
+    *sys_free_gb = (double)ms.ullAvailPageFile / 1073741824.0;  /* commit left */
+#else
+  FILE* f = fopen("/proc/self/statm", "r");
+  if (f) {
+    unsigned long long size = 0, resident = 0;
+    if (fscanf(f, "%llu %llu", &size, &resident) == 2)
+      *ws_gb = (double)resident * 4096.0 / 1073741824.0;
+    fclose(f);
+  }
+#endif
+}
+
+static void health_print(long long now, long long t0) {
+  double ws, commit, sys_free;
+  health_memory(&ws, &commit, &sys_free);
+  unsigned live = 0;
+  unsigned long long released = 0, unreleased = 0;
+  webgpu_object_stats(&live, &released, &unreleased);
+  unsigned long ok = 0, failed = 0, retries = 0;
+  int active = 0;
+#ifdef WEBLOX_USE_HTTP
+  weblox_http_counters(&ok, &failed, &retries, &active);
+#endif
+  int threads = 0;
+#ifdef WEBLOX_HAVE_SDL3
+  threads = weblox_threads_live();
+#endif
+  const double secs = 10.0;
+  const double fps = g_health_frames / secs;
+  const double avg_ms = g_health_frames
+      ? (double)g_health_gap_sum_ns / g_health_frames / 1e6 : 0.0;
+  fprintf(stderr,
+          "[health] t=%llds fps=%.1f frame_avg=%.1fms worst=%.0fms "
+          "hitches>50ms=%u freezes>250ms=%u | gpu live=%u freed=%llu "
+          "unfreed=%llu | mem ws=%.2fGB commit=%.2fGB sys_commit_left=%.2fGB "
+          "| http ok=%lu fail=%lu retry=%lu active=%d | traps=%ld threads=%d\n",
+          (now - t0) / 1000000000LL, fps, avg_ms,
+          (double)g_health_gap_max_ns / 1e6, g_health_hitches,
+          g_health_freezes, live, released, unreleased, ws, commit, sys_free,
+          ok, failed, retries, active, (long)g_trap_count, threads);
+  if (sys_free >= 0.0 && sys_free < 1.0)
+    fprintf(stderr, "[health] WARNING: Windows has %.2f GB of commit left; "
+                    "allocations will start failing\n", sys_free);
+  g_health_gap_max_ns = 0;
+  g_health_frames = g_health_hitches = g_health_freezes = 0;
+  g_health_gap_sum_ns = 0;
 }
 
 /* Host pumps call engine callbacks (input events, WebGPU completions, audio,
@@ -646,6 +735,22 @@ int main(int argc, char** argv) {
   while (run_turns > 0 ? turns < run_turns
                        : (deadline == 0 || wall_ms() < deadline)) {
     const long long p_start = now_ns();
+    {
+      /* On Windows, dragging or resizing the window runs a modal loop that
+       * stops this one; so does a sleeping laptop.  Name the pause. */
+      static long long prev_start, next_health;
+      if (prev_start && p_start - prev_start > 1000000000LL)
+        fprintf(stderr,
+                "[stall] main loop was blocked for %lld ms (window drag/resize, "
+                "system sleep or a long engine call)\n",
+                (p_start - prev_start) / 1000000LL);
+      prev_start = p_start;
+      if (!next_health) next_health = p_start + 10000000000LL;
+      if (p_start >= next_health) {
+        health_print(p_start, t_loop);
+        next_health = p_start + 10000000000LL;
+      }
+    }
 #ifdef WEBLOX_HAVE_SDL3
     g_pump_inst = &inst;
 #endif
@@ -708,6 +813,7 @@ int main(int argc, char** argv) {
           const long long gap = p_present - last_present_ns;
           if (gap > worst_gap_ns) worst_gap_ns = gap;
           if (gap > 250000000LL) ++stalls_over_250ms;
+          health_note_frame(gap);
           if (stall_log && gap > 250000000LL)
             fprintf(stderr,
                     "[gap] t=%lldms gap=%lldms turns=%lld max_turn=%lldms"

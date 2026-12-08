@@ -2,6 +2,59 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### WebGPU objects were never released: device lost after ~4 min; per-call linear lookup (2026-12-08)
+
+Windows run on `cc73545`, 22:13:38-22:17:11 (~3.5 min), user report "when I
+clicked out of it / moved it around it crashed". No `[crash]`, no `[trap]`:
+line 51,310 of 55,665 is
+
+```
+[gpu] device lost reason=1: ID3D12Device::CreateDescriptorHeap failed with E_OUTOFMEMORY (0x8007000E)
+```
+
+after which nothing renders (it looks like a hang) until the window is closed
+(`draws=3101715 presents=7262`).
+
+Cause: `emwgpuDelete` - the only release import this engine has (its `WC.h`
+imports no `wgpu*Release`; those dispatcher cases are dead) - removed the
+table entry and never released the Dawn object, as its own comment said. Every
+texture, view, bind group, command buffer and pass encoder the engine created
+stayed alive until D3D12 ran out of descriptor heap memory. Focus changes and
+window moves make the engine recreate render targets, which is why it hit
+then. **Fix**: each table entry records the Dawn release for its type (picked
+from the `emwgpuCreate*` wrapper export it was registered with, or set at the
+buffer/texture/shader/surface/queue creation sites); `Delete` calls it, frees
+a buffer's guest map copies and forgets a view's diagnostic texture binding.
+Host-owned entries (`g_device`, `g_queue`) have no release.
+
+Same table: `gpu_get` was a linear scan over up to 4,096 entries on every
+WebGPU call (~3.1 M draws in that run, each with several lookups). It is now
+an open-addressing hash (65,536 slots, max 32,768 live, backward-shift
+delete).
+
+Logging changes in the same commit (stutter and readability):
+
+- ~240 lines/s of plumbing traces (`[futex] wait`, `[fib] park/resume`,
+  `[wait ]`, `[notify]`, `[wt] control stream`, `[wt] datagram`, `[http] GET`,
+  successful `[http] ->`, `[http] disk hit`, `[vfs] register`, `[fetch]`,
+  `[def] root done`) went to an unbuffered log from the main thread; 50k of
+  55k lines in that run. They now need `WEBLOX_TRACE=1`.
+- `[health]` every 10 s: fps, average/worst frame gap, hitches > 50 ms,
+  freezes > 250 ms, live/freed/unfreed GPU objects, working set, private
+  commit, system commit left (warning under 1 GB), HTTP ok/fail/retry/active,
+  trap count, live threads.
+- `[stall] main loop was blocked for N ms` when one iteration starts > 1 s
+  after the last (Windows modal move/resize loop, sleep).
+- `[window] focus lost/gained, minimized, restored, moved, ...`.
+- Workers: `[thread] #N <role> started: os_tid=... pthread=... start=...`;
+  roles from the start index measured on this engine (531 job-pool, 138141
+  network-rna, 153932 http-fetch, 153721 engine-service, else worker), and the
+  OS thread is named `rbx-<role>-<N>`, which the crash report now prints.
+- Launcher: after every run it zips `last-run.log`, this run's `crash-*`
+  files and a `summary.txt` (build, exit code, Windows, RAM, GPU) into
+  `%USERPROFILE%\rhyoblox\report.zip` and selects it in Explorer
+  (`-NoReport` skips it).
+
 ### Workers allocated guest memory on main's instance; unguarded pumps longjmped to dead frames (2026-12-08)
 
 Two Windows runs on build `739fe7b` (the zlib fix; downloads now 0 failures):

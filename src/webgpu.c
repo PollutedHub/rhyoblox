@@ -105,57 +105,138 @@ static uint64_t gpu_ticks_ms(void) {
 
 /* Keys are the engine's own wrapper pointers from the `emwgpuCreate*`
  * exports (the browser's `Internals.jsObjects` is untyped and keyed exactly
- * that way), so they are arbitrary u32 values, not dense small indices. */
+ * that way), so they are arbitrary u32 values, not dense small indices.
+ *
+ * 2026-12-08: this was a linear array searched on every WebGPU call (millions
+ * per minute: SetBindGroup, SetPipeline, Draw...), and `emwgpuDelete` dropped
+ * the entry without releasing the Dawn object, so every texture, view, bind
+ * group and command buffer the engine ever made stayed alive on the GPU.  A
+ * ~5 min session ended in `CreateDescriptorHeap failed with E_OUTOFMEMORY`
+ * and a lost device.  Now: open-addressing hash table, and each entry carries
+ * the Dawn release for its type, called when the engine deletes it (the
+ * browser's GC does the same for the JS object). */
+typedef void (*gpu_release_fn)(void*);
+enum { GPU_KIND_OTHER = 0, GPU_KIND_BUFFER = 1, GPU_KIND_VIEW = 2 };
 typedef struct {
   u32 key;
+  unsigned char kind;
   void* object;
+  gpu_release_fn release;  /* NULL: host-owned (device, main queue) */
 } gpu_obj;
 
-#define GPU_OBJ_MAX 4096
-static gpu_obj g_objs[GPU_OBJ_MAX];
+#define GPU_TABLE_SIZE (1u << 16)          /* power of two */
+#define GPU_OBJ_MAX (GPU_TABLE_SIZE / 2)   /* keep probes short */
+static gpu_obj g_objs[GPU_TABLE_SIZE];
 static unsigned g_obj_count;
 static u32 g_obj_next = 1;
+static unsigned long long g_obj_released, g_obj_leaked;
 
-static void* gpu_get(u32 handle) {
-  if (!handle) return NULL;
-  for (unsigned i = 0; i < g_obj_count; ++i)
-    if (g_objs[i].key == handle) return g_objs[i].object;
-  return NULL;
+static unsigned gpu_slot(u32 k) {
+  k ^= k >> 16;
+  k *= 0x7feb352du;
+  k ^= k >> 15;
+  k *= 0x846ca68bu;
+  k ^= k >> 16;
+  return k & (GPU_TABLE_SIZE - 1);
 }
 
-static u32 gpu_put(void* object, u32 want) {
+static gpu_obj* gpu_find(u32 key) {
+  if (!key) return NULL;
+  for (unsigned i = gpu_slot(key);; i = (i + 1) & (GPU_TABLE_SIZE - 1)) {
+    if (g_objs[i].key == key) return &g_objs[i];
+    if (!g_objs[i].key) return NULL;
+  }
+}
+
+static void* gpu_get(u32 handle) {
+  gpu_obj* o = gpu_find(handle);
+  return o ? o->object : NULL;
+}
+
+static u32 gpu_put_kind(void* object, u32 want, gpu_release_fn release,
+                        unsigned char kind) {
   if (!object) return 0;
   if (want) {
-    for (unsigned i = 0; i < g_obj_count; ++i)
-      if (g_objs[i].key == want) {
-        g_objs[i].object = object;
-        return want;
-      }
+    gpu_obj* o = gpu_find(want);
+    if (o) {
+      o->object = object;
+      o->release = release;
+      o->kind = kind;
+      return want;
+    }
   } else {
     do {
       want = g_obj_next++;
       if (!want) want = g_obj_next++;
-    } while (gpu_get(want));
+    } while (gpu_find(want));
   }
   if (g_obj_count >= GPU_OBJ_MAX) {
-    fprintf(stderr, "[gpu] object table exhausted\n");
+    static unsigned reported;
+    if (reported++ < 8)
+      fprintf(stderr, "[gpu] object table exhausted (%u live)\n", g_obj_count);
     return 0;
   }
-  g_objs[g_obj_count].key = want;
-  g_objs[g_obj_count].object = object;
+  unsigned i = gpu_slot(want);
+  while (g_objs[i].key) i = (i + 1) & (GPU_TABLE_SIZE - 1);
+  g_objs[i].key = want;
+  g_objs[i].object = object;
+  g_objs[i].release = release;
+  g_objs[i].kind = kind;
   ++g_obj_count;
   return want;
 }
 
-static void* gpu_take(u32 handle) {
-  for (unsigned i = 0; i < g_obj_count; ++i)
-    if (g_objs[i].key == handle) {
-      void* object = g_objs[i].object;
-      g_objs[i] = g_objs[--g_obj_count];
-      return object;
-    }
-  return NULL;
+static u32 gpu_put(void* object, u32 want) {
+  return gpu_put_kind(object, want, NULL, GPU_KIND_OTHER);
 }
+
+/* Remove `handle`, copying the entry out; backward-shift deletion keeps every
+ * probe chain intact without tombstones. */
+static int gpu_take_entry(u32 handle, gpu_obj* out) {
+  gpu_obj* o = gpu_find(handle);
+  if (!o) return 0;
+  if (out) *out = *o;
+  unsigned i = (unsigned)(o - g_objs);
+  unsigned j = i;
+  for (;;) {
+    j = (j + 1) & (GPU_TABLE_SIZE - 1);
+    if (!g_objs[j].key) break;
+    const unsigned k = gpu_slot(g_objs[j].key);
+    const int stays = (i <= j) ? (i < k && k <= j) : (i < k || k <= j);
+    if (stays) continue;
+    g_objs[i] = g_objs[j];
+    i = j;
+  }
+  memset(&g_objs[i], 0, sizeof g_objs[i]);
+  --g_obj_count;
+  return 1;
+}
+
+static void* gpu_take(u32 handle) {
+  gpu_obj e;
+  return gpu_take_entry(handle, &e) ? e.object : NULL;
+}
+
+#define GPU_RELEASE_FN(Type)                                        \
+  static void gpu_release_##Type(void* o) { wgpu##Type##Release((WGPU##Type)o); }
+GPU_RELEASE_FN(Buffer)
+GPU_RELEASE_FN(Texture)
+GPU_RELEASE_FN(TextureView)
+GPU_RELEASE_FN(Sampler)
+GPU_RELEASE_FN(ShaderModule)
+GPU_RELEASE_FN(BindGroup)
+GPU_RELEASE_FN(BindGroupLayout)
+GPU_RELEASE_FN(PipelineLayout)
+GPU_RELEASE_FN(RenderPipeline)
+GPU_RELEASE_FN(ComputePipeline)
+GPU_RELEASE_FN(QuerySet)
+GPU_RELEASE_FN(CommandEncoder)
+GPU_RELEASE_FN(CommandBuffer)
+GPU_RELEASE_FN(RenderPassEncoder)
+GPU_RELEASE_FN(ComputePassEncoder)
+GPU_RELEASE_FN(Queue)
+GPU_RELEASE_FN(Surface)
+#undef GPU_RELEASE_FN
 
 /* ------------------------------------------------------------------------- */
 /* Guest struct readers (wasm32 layout)                                       */
@@ -231,6 +312,14 @@ typedef struct {
 } gpu_view_binding;
 static gpu_view_binding g_view_bindings[1024];
 static unsigned g_view_binding_count;
+
+static void gpu_view_forget(WGPUTextureView view) {
+  for (unsigned i = 0; i < g_view_binding_count; ++i)
+    if (g_view_bindings[i].view == view) {
+      g_view_bindings[i] = g_view_bindings[--g_view_binding_count];
+      return;
+    }
+}
 
 static WGPUTexture gpu_view_texture(WGPUTextureView view) {
   if (!view) return NULL;
@@ -1057,6 +1146,19 @@ static int wc_present_drop_log(void) {
 }
 bool webgpu_surface_active(void) { return g_surface != NULL; }
 
+void webgpu_object_stats(unsigned* live, unsigned long long* released,
+                         unsigned long long* unreleased) {
+#if defined(WEBLOX_HAVE_DAWN)
+  if (live) *live = g_obj_count;
+  if (released) *released = g_obj_released;
+  if (unreleased) *unreleased = g_obj_leaked;
+#else
+  if (live) *live = 0;
+  if (released) *released = 0;
+  if (unreleased) *unreleased = 0;
+#endif
+}
+
 u64 webgpu_presents(void) { return g_presents; }
 
 #if defined(WEBLOX_HAVE_DAWN)
@@ -1146,6 +1248,37 @@ static u32 gpu_get_const_mapped_range(u32 handle, u32 offset, u32 size) {
  * sees a real vtable instead of a small host index. */
 typedef u32 (*gpu_wrap_fn)(w2c_WebClient*, u32);
 
+/* The wrapper export names the object's type, so it also picks the release
+ * that `emwgpuDelete` must run. */
+static gpu_release_fn gpu_release_for(gpu_wrap_fn wrap, unsigned char* kind) {
+  *kind = GPU_KIND_OTHER;
+  if (wrap == w2c_WebClient_emwgpuCreateTextureView) {
+    *kind = GPU_KIND_VIEW;
+    return gpu_release_TextureView;
+  }
+  if (wrap == w2c_WebClient_emwgpuCreateSampler) return gpu_release_Sampler;
+  if (wrap == w2c_WebClient_emwgpuCreateBindGroup) return gpu_release_BindGroup;
+  if (wrap == w2c_WebClient_emwgpuCreateBindGroupLayout)
+    return gpu_release_BindGroupLayout;
+  if (wrap == w2c_WebClient_emwgpuCreatePipelineLayout)
+    return gpu_release_PipelineLayout;
+  if (wrap == w2c_WebClient_emwgpuCreateRenderPipeline)
+    return gpu_release_RenderPipeline;
+  if (wrap == w2c_WebClient_emwgpuCreateComputePipeline)
+    return gpu_release_ComputePipeline;
+  if (wrap == w2c_WebClient_emwgpuCreateQuerySet) return gpu_release_QuerySet;
+  if (wrap == w2c_WebClient_emwgpuCreateCommandEncoder)
+    return gpu_release_CommandEncoder;
+  if (wrap == w2c_WebClient_emwgpuCreateCommandBuffer)
+    return gpu_release_CommandBuffer;
+  if (wrap == w2c_WebClient_emwgpuCreateRenderPassEncoder)
+    return gpu_release_RenderPassEncoder;
+  if (wrap == w2c_WebClient_emwgpuCreateComputePassEncoder)
+    return gpu_release_ComputePassEncoder;
+  if (wrap == w2c_WebClient_emwgpuCreateTexture) return gpu_release_Texture;
+  return NULL;
+}
+
 static u32 gpu_wrapped(void* object, gpu_wrap_fn wrap) {
   u32 key = 0;
   if (object && weblox_current_instance()) key = wrap(weblox_current_instance(), 0);
@@ -1160,7 +1293,9 @@ static u32 gpu_wrapped(void* object, gpu_wrap_fn wrap) {
     }
     return 0;
   }
-  return gpu_put(object, key);
+  unsigned char kind;
+  gpu_release_fn release = gpu_release_for(wrap, &kind);
+  return gpu_put_kind(object, key, release, kind);
 }
 
 /* engine=1 means the engine already allocated a wrapper pointer and passed it
@@ -1178,7 +1313,9 @@ static u32 gpu_wrapped_at(void* object, gpu_wrap_fn wrap, u32 want, int engine) 
       }
       return 0;
     }
-    return gpu_put(object, want);
+    unsigned char kind;
+    gpu_release_fn release = gpu_release_for(wrap, &kind);
+    return gpu_put_kind(object, want, release, kind);
   }
   return gpu_wrapped(object, wrap);
 }
@@ -1193,13 +1330,15 @@ static u32 gpu_engine_handle(u32 want, gpu_wrap_fn wrap) {
  * (engine-supplied handle) families. */
 static u32 gpu_new_buffer(WGPUDevice dev, u32 desc, u32 want) {
   WGPUBufferDescriptor d = gpu_buffer_desc(desc);
-  return gpu_put(wgpuDeviceCreateBuffer(dev, &d), want);
+  return gpu_put_kind(wgpuDeviceCreateBuffer(dev, &d), want,
+                      gpu_release_Buffer, GPU_KIND_BUFFER);
 }
 static u32 gpu_new_texture(WGPUDevice dev, u32 desc, u32 want) {
   WGPUTextureFormat fmts[8];
   size_t nf = 0;
   WGPUTextureDescriptor d = gpu_texture_desc(desc, fmts, &nf);
-  return gpu_put(wgpuDeviceCreateTexture(dev, &d), want);
+  return gpu_put_kind(wgpuDeviceCreateTexture(dev, &d), want,
+                      gpu_release_Texture, GPU_KIND_OTHER);
 }
 static u32 gpu_new_shader(WGPUDevice dev, u32 desc, u32 want) {
   /* ShaderModuleDescriptor: nextInChain is a WGSL descriptor with
@@ -1251,7 +1390,7 @@ static u32 gpu_new_shader(WGPUDevice dev, u32 desc, u32 want) {
     fprintf(stderr, "[slow] shader-module %.0f ms bytes=%zu\n",
             (double)shader_ns / 1000000.0, code_len);
 #endif
-  return gpu_put(module, want);
+  return gpu_put_kind(module, want, gpu_release_ShaderModule, GPU_KIND_OTHER);
 }
 #endif
 
@@ -1287,11 +1426,13 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
       gpu_log_once("InstanceCreateSurface (no engine wrapper)");
       return 0;
     }
-    return gpu_put(g_surface, key);
+    /* Balances the AddRef above when the engine drops its handle. */
+    return gpu_put_kind(g_surface, key, gpu_release_Surface, GPU_KIND_OTHER);
   }
   if (!strcmp(n, "DeviceGetQueue")) {
     if (!dev) { gpu_log_once("DeviceGetQueue (no device)"); return 0; }
-    return gpu_put(wgpuDeviceGetQueue(dev), 0);
+    return gpu_put_kind(wgpuDeviceGetQueue(dev), 0, gpu_release_Queue,
+                        GPU_KIND_OTHER);
   }
   if (!strcmp(n, "DeviceCreateBuffer")) {
     if (!dev) { gpu_log_once("DeviceCreateBuffer (no device)"); return 0; }
@@ -1886,10 +2027,22 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     return 0;
   }
   if (!strcmp(n, "Delete")) {
-    /* The browser table is untyped and `emwgpuDelete` only drops the entry;
-     * the JS object is reclaimed by GC.  Drop ours the same way.  A typed
-     * slot table would let this release the native object too. */
-    gpu_take(a0);
+    /* The engine's refcount for this wrapper reached zero.  In the page the
+     * JS object is then reclaimed by GC, which frees the GPU object; here the
+     * entry's typed Dawn release does that.  Dawn keeps anything still in
+     * use (a view inside a bind group, a buffer in a pending submit) alive
+     * through its own references. */
+    gpu_obj e;
+    if (gpu_take_entry(a0, &e)) {
+      if (e.kind == GPU_KIND_BUFFER) gpu_unmap_guest_copies(a0);
+      if (e.kind == GPU_KIND_VIEW) gpu_view_forget((WGPUTextureView)e.object);
+      if (e.release) {
+        e.release(e.object);
+        ++g_obj_released;
+      } else {
+        ++g_obj_leaked;
+      }
+    }
     return 0;
   }
   if (!strcmp(n, "BufferUnmap")) {

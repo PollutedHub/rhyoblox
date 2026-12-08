@@ -359,7 +359,7 @@ static void reap_roots(void) {
   for (int i = 0; i < LIVE_ROOT_LIMIT; ++i) {
     live_root* slot = &g_live_roots[i];
     if (!slot->handle || !weblox_root_done(slot->handle)) continue;
-    fprintf(stderr, "[def] root done kind=%d\n", (int)slot->kind);
+    if (weblox_trace()) fprintf(stderr, "[def] root done kind=%d\n", (int)slot->kind);
     weblox_root_free(slot->handle);
     free(slot->arg);
     memset(slot, 0, sizeof *slot);

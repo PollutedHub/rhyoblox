@@ -208,6 +208,10 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- `emwgpuDelete` never released Dawn objects, so D3D12 ran out of memory and
+  the device was lost after a few minutes; deletes now release by type, the
+  object table is a hash, plumbing traces need `WEBLOX_TRACE=1`, and a
+  `[health]` line logs fps/hitches/GPU/memory/HTTP every 10 s (2026-12-08).
 - Fetch completions ran guest `malloc` on main's instance from the HTTP
   worker, corrupting main's guest stack (the "unaligned atomic" freezes);
   guest calls now use the calling thread's instance, host pumps are

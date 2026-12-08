@@ -626,10 +626,46 @@ static void fill_gamepad(u32 at, SDL_Gamepad* pad, bool connected, int index) {
   put_str_at(at, offsetof(EmsGamepad, mapping), "standard", 64);
 }
 
+/* One line per window state change, so a log shows what the user did right
+ * before a problem (clicked away, minimised, dragged the window).  Moves are
+ * reported once per drag, not per pixel. */
+static void log_window_event(const SDL_Event* e) {
+  static Uint64 last_move_ns;
+  const char* what = NULL;
+  switch (e->type) {
+    case SDL_EVENT_WINDOW_FOCUS_LOST: what = "focus lost"; break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED: what = "focus gained"; break;
+    case SDL_EVENT_WINDOW_MINIMIZED: what = "minimized"; break;
+    case SDL_EVENT_WINDOW_MAXIMIZED: what = "maximized"; break;
+    case SDL_EVENT_WINDOW_RESTORED: what = "restored"; break;
+    case SDL_EVENT_WINDOW_HIDDEN: what = "hidden"; break;
+    case SDL_EVENT_WINDOW_SHOWN: what = "shown"; break;
+    case SDL_EVENT_WINDOW_OCCLUDED: what = "occluded"; break;
+    case SDL_EVENT_WINDOW_ENTER_FULLSCREEN: what = "fullscreen on"; break;
+    case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN: what = "fullscreen off"; break;
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED: what = "moved to another display"; break;
+    case SDL_EVENT_WINDOW_MOVED: {
+      const Uint64 now = SDL_GetTicksNS();
+      if (now - last_move_ns > 1000000000ull) what = "moved";
+      last_move_ns = now;
+      break;
+    }
+    default: break;
+  }
+  if (what) {
+    if (e->type == SDL_EVENT_WINDOW_MOVED)
+      fprintf(stderr, "[window] %s to %d,%d\n", what, (int)e->window.data1,
+              (int)e->window.data2);
+    else
+      fprintf(stderr, "[window] %s\n", what);
+  }
+}
+
 static void pump_sdl_events(void) {
   SDL_Event event;
   g_scratch_used = 0;
   while (SDL_PollEvent(&event)) {
+    log_window_event(&event);
     switch (event.type) {
       case SDL_EVENT_QUIT:
         g_should_close = 1;

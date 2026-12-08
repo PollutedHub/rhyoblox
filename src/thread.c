@@ -19,6 +19,8 @@ typedef struct worker {
   u32 pthread_ptr;
   u32 start;
   u32 arg;
+  int number;           /* 1-based creation order, as in "[pthread] thread #N" */
+  const char* role;     /* what the engine uses this thread for, if known */
   // The page's `__pthread_create_js` is a suspending import: the caller's
   // promise resolves only once the new worker has loaded the module and run
   // its `cmd:2` init.  Ours returns before the thread exists at all, so the
@@ -34,6 +36,20 @@ static u32 read_guest_u32(u32 address) {
 }
 
 static u32 g_pending_main_ptr;
+static SDL_AtomicInt g_thread_seq;
+
+/* Start-routine table indices of the engine's threads, as measured on
+ * version-aef21dbbee1e453e (docs/FINDINGS.md): they change with every engine
+ * build, so an unknown index is simply reported as "worker". */
+static const char* thread_role(u32 start) {
+  switch (start) {
+    case 531: return "job-pool";
+    case 138141: return "network-rna";
+    case 153932: return "http-fetch";
+    case 153721: return "engine-service";
+    default: return "worker";
+  }
+}
 static int g_pending_main_init;
 
 // Worker threads still running.  A returned start routine does not let the
@@ -118,7 +134,10 @@ static int SDLCALL worker_main(void* param) {
     w2c_WebClient_set_stack_ptr(&w->inst, top);
   }
   guest_put_u32(w->pthread_ptr + 112, 1);  // pthread "started" flag
-  fprintf(stderr, "[thread] worker ptr=%u start=%u stack=%x..%x\n",
+  fprintf(stderr,
+          "[thread] #%d %s started: os_tid=%llu pthread=%u start=%u "
+          "guest_stack=%x..%x\n",
+          w->number, w->role, (unsigned long long)SDL_GetCurrentThreadID(),
           w->pthread_ptr, w->start, top, bottom);
 
   {
@@ -250,7 +269,12 @@ u32 w2c_env_0x5F_pthread_create_js(struct w2c_env* env, u32 pthread_ptr,
   w->start = start;
   w->arg = arg;
   w->ready = SDL_CreateSemaphore(0);
-  SDL_Thread* thread = SDL_CreateThread(worker_main, "rhyoblox-worker", w);
+  w->number = SDL_AddAtomicInt(&g_thread_seq, 1) + 1;
+  w->role = thread_role(start);
+  /* The OS thread name shows up in crash reports and debuggers. */
+  char tname[48];
+  snprintf(tname, sizeof tname, "rbx-%s-%d", w->role, w->number);
+  SDL_Thread* thread = SDL_CreateThread(worker_main, tname, w);
   if (!thread) {
     if (w->ready) SDL_DestroySemaphore(w->ready);
     free(w);

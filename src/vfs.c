@@ -92,7 +92,7 @@ static int register_asset(w2c_WebClient* inst, const char* path, u64 size) {
   }
   u32 rc = w2c_WebClient_rbx_fs_register_asset(inst, p, (u32)size);
   w2c_WebClient_free(inst, p);
-  fprintf(stderr, "[vfs] register %s size=%llu -> %u\n", path,
+  if (weblox_trace()) fprintf(stderr, "[vfs] register %s size=%llu -> %u\n", path,
           (unsigned long long)size, rc);
   return rc == 0;
 }

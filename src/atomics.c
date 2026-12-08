@@ -315,11 +315,11 @@ u32 weblox_atomic_wait_js(wasm_rt_shared_memory_t* memory, u32 address,
   while (*cursor && *cursor != &wait) cursor = &(*cursor)->next;
   if (*cursor) *cursor = wait.next;
   SDL_UnlockMutex(g_lock);
-  fprintf(stderr,
+  if (weblox_trace()) fprintf(stderr,
           "[wait ] park addr=%u want=%u deadline=%llu fiber=%p key=%u\n",
           address, expected, (unsigned long long)wait.deadline, wait.fiber,
           wait.park_key);
-  fprintf(stderr, "[wait ] resume addr=%u want=%u code=%u key=%u\n", address,
+  if (weblox_trace()) fprintf(stderr, "[wait ] resume addr=%u want=%u code=%u key=%u\n", address,
           expected, code, wait.park_key);
   return code;
 }
@@ -343,7 +343,7 @@ u32 weblox_atomic_notify(wasm_rt_shared_memory_t* memory, u32 address,
     if (wait->used && wait->address == address && wait->memory == memory) {
       if (ready_push(wait->fiber, 0)) {  // woken by notify
         wait->used = 0;
-        fprintf(stderr,
+        if (weblox_trace()) fprintf(stderr,
                 "[notify] guest addr=%u want=%u fiber=%p key=%u\n", address,
                 wait->expected, wait->fiber,
                 weblox_fiber_park_key(wait->fiber));
@@ -390,7 +390,7 @@ void weblox_atomic_pump(void) {
 
   while (ready) {
     ready_item* next = ready->next;
-    fprintf(stderr, "[notify] pump wake fiber=%p key=%u code=%u\n",
+    if (weblox_trace()) fprintf(stderr, "[notify] pump wake fiber=%p key=%u code=%u\n",
             ready->fiber, weblox_fiber_park_key(ready->fiber), ready->code);
     weblox_fiber_resume_parked(ready->fiber, ready->code);
     free(ready);
@@ -455,7 +455,7 @@ void weblox_atomic_pump(void) {
   SDL_UnlockMutex(g_lock);
   while (due) {
     ready_item* next = due->next;
-    fprintf(stderr, "[notify] pump wake fiber=%p key=%u code=%u\n", due->fiber,
+    if (weblox_trace()) fprintf(stderr, "[notify] pump wake fiber=%p key=%u code=%u\n", due->fiber,
             weblox_fiber_park_key(due->fiber), due->code);
     weblox_fiber_resume_parked(due->fiber, due->code);
     free(due);

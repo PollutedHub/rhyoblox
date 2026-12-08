@@ -73,6 +73,25 @@ static const char* code_name(DWORD code) {
   }
 }
 
+/* "rbx-http-fetch-3" etc.: SDL names each worker thread (src/thread.c). */
+static void thread_name(char* out, size_t cap) {
+  out[0] = 0;
+  typedef HRESULT(WINAPI * get_desc_fn)(HANDLE, PWSTR*);
+  static get_desc_fn get_desc;
+  static int looked;
+  if (!looked) {
+    looked = 1;
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    if (k32) get_desc = (get_desc_fn)(void*)GetProcAddress(k32, "GetThreadDescription");
+  }
+  if (!get_desc) return;
+  PWSTR wide = NULL;
+  if (SUCCEEDED(get_desc(GetCurrentThread(), &wide)) && wide) {
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, out, (int)cap, NULL, NULL);
+    LocalFree(wide);
+  }
+}
+
 static int in_guest(uintptr_t a) {
   return g_guest_hi && a >= g_guest_lo && a < g_guest_hi;
 }
@@ -199,8 +218,11 @@ static void report(EXCEPTION_POINTERS* info, const char* why) {
   const EXCEPTION_RECORD* rec = info->ExceptionRecord;
   const char* name = code_name(rec->ExceptionCode);
   out("\n[crash] ===== native crash (%s) =====\n", why);
-  out("[crash] code=0x%08lX %s thread=%lu\n", (unsigned long)rec->ExceptionCode,
-      name ? name : "", (unsigned long)GetCurrentThreadId());
+  char tname[96];
+  thread_name(tname, sizeof tname);
+  out("[crash] code=0x%08lX %s thread=%lu (%s)\n",
+      (unsigned long)rec->ExceptionCode, name ? name : "",
+      (unsigned long)GetCurrentThreadId(), tname[0] ? tname : "main or unnamed");
   if ((rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION ||
        rec->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
       rec->NumberParameters >= 2) {

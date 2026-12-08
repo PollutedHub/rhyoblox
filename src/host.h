@@ -19,6 +19,12 @@ void* weblox_mem_base(void);
  * `weblox_instance` (which is main's) from a worker: that runs on main's
  * guest stack while main is using it and corrupts it (2026-12-08). */
 w2c_WebClient* weblox_current_instance(void);
+
+/* WEBLOX_TRACE=1 turns on the per-event plumbing traces (futex waits, fiber
+ * park/resume, every fetch, QUIC stream chatter).  They ran at ~240 lines/s
+ * into an unbuffered log on the main thread, costing frame time and burying
+ * the lines that matter; off by default since 2026-12-08. */
+int weblox_trace(void);
 uint64_t weblox_mem_size(void);
 
 // WebClient.js starts with lastPointerType = "mouse" and updates it on every

@@ -35,6 +35,9 @@ int weblox_http_get(const char* url, size_t max_bytes, char** out, size_t* out_l
 // host stack.  Process-wide, so a BENCH line can tell whether the JSPI-style
 // path was actually exercised.
 void weblox_http_stats(unsigned long* parks, unsigned long* blocks);
+/* Totals since start, for the periodic [health] line. */
+void weblox_http_counters(unsigned long* ok, unsigned long* failed,
+                          unsigned long* retries, int* active);
 
 // The page reads RBXEventTrackerV2 from document.cookie and passes its
 // `browserid` to set_browser_tracker_id.  Same source here: WC_COOKIE or the

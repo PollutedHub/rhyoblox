@@ -1322,7 +1322,7 @@ static int wt_recv_datagram(ngtcp2_conn* conn, uint32_t flags,
   wt_conn* c = (wt_conn*)user_data;
   atomic_fetch_add(&g_wt_dgrams_in, 1);
   atomic_fetch_add(&g_wt_dgram_bytes_in, datalen);
-  fprintf(stderr, "[wt] datagram in %zu B\n", datalen);
+  if (weblox_trace()) fprintf(stderr, "[wt] datagram in %zu B\n", datalen);
   wt_dgram_log("in", data, datalen);
   if (c->datagram_prefix) {
     /* Chrome's `datagrams.readable` yields only the bytes after this one-byte
@@ -1793,7 +1793,7 @@ static void wt_flush_raw(wt_conn* c) {
       return;
     }
     if (nwrite > 0) {
-      fprintf(stderr, "[wt] control stream %lld: %ld B (data %ld)\n",
+      if (weblox_trace()) fprintf(stderr, "[wt] control stream %lld: %ld B (data %ld)\n",
               (long long)w->stream_id, (long)nwrite, (long)datalen);
       wt_send_packet(c, c->pkt, (size_t)nwrite);
     }
@@ -2304,7 +2304,7 @@ static void wt_send_datagram_impl(struct w2c_env* env, u32 id, u32 ptr,
         wt_now_us());
     if (nwrite > 0) {
       wt_send_packet(conn, conn->pkt, (size_t)nwrite);
-      fprintf(stderr, "[wt] datagram out %u B\n", len);
+      if (weblox_trace()) fprintf(stderr, "[wt] datagram out %u B\n", len);
       /* Not an ack: the ack_datagram/lost_datagram callbacks report the
        * frame's fate once the peer acknowledges or the packet is declared
        * lost.  Only report loss here if the frame did not fit this packet. */

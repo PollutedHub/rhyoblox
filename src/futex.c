@@ -36,7 +36,7 @@ u32 w2c_env_0x5F_asyncjs_0x5FrbxFutexWaitMainJspi(struct w2c_env* env,
   } else if (timeout_ms < (f64)(INT64_MAX / SDL_NS_PER_MS)) {
     timeout_ns = (s64)ceil(timeout_ms * (f64)SDL_NS_PER_MS);
   }
-  fprintf(stderr, "[futex] wait addr=%u want=%u timeout=%.1fms main=%d "
+  if (weblox_trace()) fprintf(stderr, "[futex] wait addr=%u want=%u timeout=%.1fms main=%d "
                   "fiber=%p key=%u\n",
           address, value, timeout_ms, weblox_fiber_on_main_thread(),
           weblox_fiber_current_handle(), weblox_fiber_current_key());

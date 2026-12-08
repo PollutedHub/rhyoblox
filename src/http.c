@@ -476,6 +476,7 @@ static http_job* g_pending_head;
 static http_job* g_pending_tail;
 static CURLM* g_multi;
 static int g_active_jobs;
+static _Atomic unsigned long g_http_ok, g_http_failed, g_http_retries;
 static int g_io_started;
 static int g_io_stop;
 
@@ -534,6 +535,7 @@ static int http_job_retry(http_job* job, CURL* easy, CURLcode rc) {
   if (job->resp_headers.data) job->resp_headers.data[0] = 0;
   curl_easy_setopt(easy, CURLOPT_FRESH_CONNECT, 1L);
   ++job->retries;
+  atomic_fetch_add(&g_http_retries, 1);
   fprintf(stderr, "[http] retry %d/%d after curl error %d (%s): %s\n",
           job->retries, HTTP_MAX_RETRIES, (int)rc, curl_easy_strerror(rc),
           job->url ? job->url : "(null)");
@@ -743,6 +745,14 @@ static void http_job_submit(http_job* job) {
 
 static _Atomic unsigned long g_http_parks;
 static _Atomic unsigned long g_http_blocks;
+
+void weblox_http_counters(unsigned long* ok, unsigned long* failed,
+                          unsigned long* retries, int* active) {
+  if (ok) *ok = atomic_load(&g_http_ok);
+  if (failed) *failed = atomic_load(&g_http_failed);
+  if (retries) *retries = atomic_load(&g_http_retries);
+  if (active) *active = g_active_jobs;  /* racy read: a gauge, not a count */
+}
 
 void weblox_http_stats(unsigned long* parks, unsigned long* blocks) {
   if (parks) *parks = atomic_load(&g_http_parks);
@@ -1675,6 +1685,10 @@ static int http_finish_jobs(w2c_WebClient* inst) {
               data = 0;
           }
         }
+        if (code >= 200 && code < 400)
+          atomic_fetch_add(&g_http_ok, 1);
+        else
+          atomic_fetch_add(&g_http_failed, 1);
         if (job->rc != CURLE_OK)
           fprintf(stderr,
                   "[http] -> %ld %zu bytes in %.0f ms (curl error %d: %s, "
@@ -1682,7 +1696,7 @@ static int http_finish_jobs(w2c_WebClient* inst) {
                   code, job->out.len, now_ms() - job->started_ms,
                   (int)job->rc, curl_easy_strerror(job->rc), job->retries,
                   job->url);
-        else
+        else if (weblox_trace() || code < 200 || code >= 300)
           fprintf(stderr, "[http] -> %ld %zu bytes in %.0f ms\n", code,
                   job->out.len, now_ms() - job->started_ms);
         finish_fetch(job->fetch, data, job->out.data ? job->out.len : 0, code,
@@ -1735,7 +1749,7 @@ void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
     cb_push(fetch, cb_err);
     return;
   }
-  fprintf(stderr, "[http] %s %s\n", method, url);
+  if (weblox_trace()) fprintf(stderr, "[http] %s %s\n", method, url);
 
   int is_join = host_is(url, "gamejoin.roblox.com") && strstr(url, "/join");
   int roblox = host_is(url, "roblox.com") || strstr(url, ".roblox.com");
@@ -1747,7 +1761,7 @@ void w2c_env_emscripten_start_fetch(struct w2c_env* env, u32 fetch) {
     u32 cached_len = 0;
     if (weblox_fetch_cache_get(url, &cached_data, &cached_len)) {
       char* cached_headers = weblox_fetch_cache_headers(url);
-      fprintf(stderr, "[http] disk hit %u bytes %s\n", cached_len, url);
+      if (weblox_trace()) fprintf(stderr, "[http] disk hit %u bytes %s\n", cached_len, url);
       finish_fetch(fetch, cached_data, cached_len, 200, cached_headers,
                    cb_ready, cb_ok, cb_err);
       free(cached_headers);

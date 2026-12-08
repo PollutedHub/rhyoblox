@@ -38,6 +38,10 @@ bool webgpu_surface_active(void);
 
 // Number of frames webgpu_present() has put on the native surface.
 u64 webgpu_presents(void);
+/* Live engine-visible WebGPU objects, and how many emwgpuDelete released or
+ * could not release (no known type), for the periodic [health] line. */
+void webgpu_object_stats(unsigned* live, unsigned long long* released,
+                         unsigned long long* unreleased);
 
 // presentBrowserFrame: the engine hands the device handle, the texture it
 // rendered into and a finished command buffer.  Copies the texture to the

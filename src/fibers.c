@@ -385,11 +385,11 @@ u32 weblox_fiber_park(void) {
   self->key = 0;
   self->result = 0;
   self->park_key = 0xF0000000u | ++g_ft.park_seq;
-  fprintf(stderr, "[fib] park key=%u prev=%u tid=%llu\n", self->park_key,
+  if (weblox_trace()) fprintf(stderr, "[fib] park key=%u prev=%u tid=%llu\n", self->park_key,
           self->prev_key, (unsigned long long)SDL_GetThreadID(NULL));
   g_ft.next = &g_ft.host;
   mco_yield(self->co);
-  fprintf(stderr, "[fib] resume key=%u code=%u\n", self->park_key,
+  if (weblox_trace()) fprintf(stderr, "[fib] resume key=%u code=%u\n", self->park_key,
           self->result);
   return self->result;
 }
@@ -402,7 +402,7 @@ void weblox_fiber_resume_parked(void* handle, u32 code) {
             fiber->park_key);
     return;
   }
-  fprintf(stderr, "[fib] resume park key=%u code=%u root=%d\n",
+  if (weblox_trace()) fprintf(stderr, "[fib] resume park key=%u code=%u root=%d\n",
           fiber->park_key, code, fiber->root ? 1 : 0);
   fiber->result = code;
   fiber->state = fiber->prev_state;
