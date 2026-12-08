@@ -120,40 +120,8 @@ jobs:
           cp stage/share/rhyoblox/data/meta.json dist/rhyoblox-windows-x64/data/meta.json
           cp stage/share/rhyoblox/meta.json       dist/rhyoblox-windows-x64/meta.json
 
-          # Write a quick-start README into the bundle
-          cat > dist/rhyoblox-windows-x64/README.txt <<'README'
-rhyoblox — Roblox WebClient host
-=================================
-
-USAGE
------
-rhyoblox.exe --place-id <PLACE_ID> --roblosecurity <COOKIE>
-
-  --place-id N        The numeric place ID to join (e.g. 72858262610964)
-  --roblosecurity V   Your .ROBLOSECURITY cookie value (from browser DevTools)
-  --version           Print build info and exit
-  --help              Show all options
-
-TIPS
-----
-- The window is 1280x720 by default.
-- Settings are auto-fetched from Roblox CDN on startup (fixes Error 256).
-- To skip the fetch: set environment variable WC_SETTINGS_NO_FETCH=1
-  and point WC_SETTINGS at a saved settings JSON file.
-- If you get an MSVCP140.dll error, install the Visual C++ Redistributable
-  from https://aka.ms/vs/17/release/vc_redist.x64.exe
-
-HOW TO GET YOUR COOKIE
------------------------
-1. Open Roblox in Chrome/Firefox, log in.
-2. Open DevTools (F12) > Application > Cookies > .roblox.com
-3. Copy the value of ".ROBLOSECURITY"
-4. Paste it after --roblosecurity (keep it secret!)
-
-SOURCE
-------
-https://github.com/PollutedHub/rhyoblox
-README
+          # Copy the quick-start README into the bundle (source: README.txt in repo root)
+          cp README.txt dist/rhyoblox-windows-x64/README.txt
 
           # zip (Windows-native, no extra tools needed)
           cd dist
@@ -175,21 +143,27 @@ README
           set -euo pipefail
           TAG="latest"
           TITLE="rhyoblox latest (Windows x64)"
-          BODY="Auto-built from \`main\` @ \`${GITHUB_SHA:0:12}\` — always the most recent build.
+          SHA12="${GITHUB_SHA:0:12}"
 
-**Download**: \`rhyoblox-windows-x64.zip\` — extract and run \`rhyoblox.exe\`
-
-**Usage**:
-\`\`\`
-rhyoblox.exe --place-id 72858262610964 --roblosecurity YOUR_COOKIE
-\`\`\`
-
-Get your cookie from browser DevTools → Application → Cookies → .roblox.com → .ROBLOSECURITY
-
-**PowerShell one-liner install** (extracts to \`%USERPROFILE%\\rhyoblox\`):
-\`\`\`powershell
-iwr https://github.com/$GITHUB_REPOSITORY/releases/download/latest/rhyoblox-windows-x64.zip -OutFile \"\$env:TEMP\\rhyoblox.zip\"; Expand-Archive \"\$env:TEMP\\rhyoblox.zip\" -DestinationPath \"\$env:USERPROFILE\\rhyoblox\" -Force; Write-Host 'Installed to' \$env:USERPROFILE\\rhyoblox\\rhyoblox-windows-x64
-\`\`\`"
+          # Build release notes into a file (avoids YAML special-char issues)
+          NOTES_FILE="$(mktemp --suffix=.md)"
+          {
+            echo "Auto-built from \`main\` @ \`${SHA12}\` -- always the most recent build."
+            echo ""
+            echo "**Download**: \`rhyoblox-windows-x64.zip\` -- extract and run \`rhyoblox.exe\`"
+            echo ""
+            echo "**Usage**:"
+            echo "\`\`\`"
+            echo "rhyoblox.exe --place-id 72858262610964 --roblosecurity YOUR_COOKIE"
+            echo "\`\`\`"
+            echo ""
+            echo "Get your cookie from browser DevTools > Application > Cookies > .roblox.com > .ROBLOSECURITY"
+            echo ""
+            echo "**PowerShell one-liner install** (extracts to %USERPROFILE%\\rhyoblox):"
+            echo "\`\`\`powershell"
+            echo "iwr https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/rhyoblox-windows-x64.zip -OutFile \"\$env:TEMP\\rhyoblox.zip\"; Expand-Archive \"\$env:TEMP\\rhyoblox.zip\" -DestinationPath \"\$env:USERPROFILE\\rhyoblox\" -Force; Write-Host 'Installed to' \$env:USERPROFILE\\rhyoblox\\rhyoblox-windows-x64"
+            echo "\`\`\`"
+          } > "$NOTES_FILE"
 
           # Delete existing latest tag/release if present, then recreate
           gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
@@ -198,7 +172,9 @@ iwr https://github.com/$GITHUB_REPOSITORY/releases/download/latest/rhyoblox-wind
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --title "$TITLE" \
-            --notes "$BODY" \
+            --notes-file "$NOTES_FILE" \
             --prerelease \
             dist/rhyoblox-windows-x64.zip \
             dist/rhyoblox-windows-x64.tar.zst
+
+          rm -f "$NOTES_FILE"
