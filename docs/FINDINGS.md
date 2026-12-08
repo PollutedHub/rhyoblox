@@ -2,6 +2,35 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### OPEN: place 72858262610964 stalls on "Joining server" — stream 15 gets no active read callback (2026-12-08)
+
+Windows x64 O3 bundle, `version-aef21dbbee1e453e`, clean machine (`whysosadspc`).
+The window opens (title now "rhyoblox"), WebTransport connects (`[wt] read … hs=1`,
+datagrams in), no Error 256 and no kick. It freezes on "Joining server". The
+host log repeats, roughly every QUIC read:
+
+```
+[wt] read 44 B rv=0 hs=1 closing=0 draining=0
+[embind] call rbx_wasm_rna_on_receive_ring_slot(5) -> ok
+[log] Warning [DFLog::RbxTransportRnaExpConnection] WASM receive ring stream
+      data arrived without an active read callback: streamId=15 len=11
+```
+
+streamId=15 is a synthetic guest id (WebClient.js numbers incoming WT streams
+3,7,11,15,…), i.e. the 4th accepted WT stream, delivered through
+`wt_stream_route` → `wt_deliver` → `stream_try_put`, which honors
+`in_paused`/`in_outstanding`. So the engine resumed the stream, the host
+delivered, then the engine stopped reading while the host kept delivering — a
+receive-ring read-callback lifecycle mismatch, not a pause-gate miss.
+
+Not a regression from the 2026-12-08 rename/CI work (that touched only the asset
+URL, the release workflow and the window title, never `webtransport.c`). The
+same host has joined places 1818, 189707 and Crossroads. Status: **open**, needs
+a live capture with `WC_WT_STREAM_LOG=1 WC_STALL_LOG=1` from launch and an A/B
+against a known-good place to tell place-specific from general. Do not blind-edit
+the `stream_try_put`/`receive_ring_consumed`/`resume_stream_read` state machine
+without that capture — it currently joins other places.
+
 ### Windows bundle must ship the OpenSSL runtime DLLs or it dies at load (2026-12-08)
 
 The host links against the slproweb OpenSSL **import** libraries

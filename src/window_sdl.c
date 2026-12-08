@@ -1023,7 +1023,7 @@ bool weblox_window_init(int width, int height) {
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
   SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
   SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
-  g_window = SDL_CreateWindow("Weblox", g_width, g_height,
+  g_window = SDL_CreateWindow("rhyoblox", g_width, g_height,
                               SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
   if (!g_window) {
     fprintf(stderr, "[window] SDL_CreateWindow failed: %s\n", SDL_GetError());
