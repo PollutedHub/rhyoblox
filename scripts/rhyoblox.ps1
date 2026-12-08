@@ -49,10 +49,11 @@ if (-not $Cookie) {
 }
 
 # --- update check ----------------------------------------------------------
-# Use a HEAD on the download URL (no GitHub API -> no 60/hr rate limit, no 403).
-# The release URL redirects to the asset store; its ETag/Last-Modified changes
-# whenever the bundle is rebuilt, so it is our version marker.
-$url = "https://github.com/$Repo/releases/download/latest/$ZipName"
+# GET the tiny build-id.txt asset (its contents are the build's commit SHA) and
+# compare to the local marker. No GitHub API (avoids the 60/hr 403) and a plain
+# GET, because a HEAD on the signed asset URL returns 401.
+$url    = "https://github.com/$Repo/releases/download/latest/$ZipName"
+$verUrl = "https://github.com/$Repo/releases/download/latest/build-id.txt"
 $remoteVer = $null
 $needUpdate = $true
 
@@ -60,11 +61,14 @@ if ($NoUpdate -and (Test-Path $Exe)) {
   $needUpdate = $false
 } else {
   try {
-    $head = Invoke-WebRequest -Uri $url -Method Head -MaximumRedirection 5 -UseBasicParsing `
+    $resp = Invoke-WebRequest -Uri $verUrl -MaximumRedirection 5 -UseBasicParsing `
       -Headers @{ "User-Agent" = "rhyoblox-launcher" }
-    $remoteVer = $head.Headers["ETag"]
-    if (-not $remoteVer) { $remoteVer = $head.Headers["Last-Modified"] }
-    if (-not $remoteVer) { $remoteVer = $head.Headers["Content-Length"] }
+    $raw = $resp.Content
+    if ($raw -is [byte[]]) {
+      $remoteVer = ([System.Text.Encoding]::UTF8.GetString($raw)).Trim()
+    } else {
+      $remoteVer = ("$raw").Trim()
+    }
   } catch {
     $remoteVer = $null
   }

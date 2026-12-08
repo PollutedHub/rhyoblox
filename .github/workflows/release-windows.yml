@@ -174,6 +174,12 @@ jobs:
           TITLE="rhyoblox latest (Windows x64)"
           SHA12="${GITHUB_SHA:0:12}"
 
+          # Tiny version marker the launcher GETs to decide whether to pull the
+          # big zip. A HEAD on the signed asset URL returns 401, and the GitHub
+          # API rate-limits unauthenticated callers (403), so the launcher reads
+          # this asset's *contents* over a plain GET instead.
+          printf '%s\n' "$GITHUB_SHA" > dist/build-id.txt
+
           # Build release notes into a file (avoids YAML special-char issues)
           NOTES_FILE="$(mktemp --suffix=.md)"
           {
@@ -211,6 +217,7 @@ jobs:
             --title "$TITLE" \
             --notes-file "$NOTES_FILE" \
             --prerelease \
+            dist/build-id.txt \
             dist/rhyoblox-windows-x64.zip \
             dist/rhyoblox-windows-x64.tar.zst
 
