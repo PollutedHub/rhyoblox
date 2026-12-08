@@ -190,6 +190,15 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- Per-client-version engine assets live only in upstream `kingdudely/Weblox`
+  releases; this fork releases the host binary only. `WEBLOX_ASSET_REPO`
+  defaults to upstream and must not be repointed at the fork (2026-12-08).
+- Windows CI resolved `cc` to MinGW GCC ahead of clang-cl, which broke the
+  ngtcp2 TLS backend; `release-windows` now sets up the MSVC env and pins
+  `clang-cl`/`lld-link` explicitly (2026-12-08).
+- GitHub Actions parses heredoc bodies inside `run:` blocks as YAML, so
+  column-0 content silently fails the whole workflow before any job starts
+  (empty `jobs` array, 404 logs) (2026-12-08).
 - Present drops are zero; `WEBLOX_PRESENT_MODE=immediate` fixes perceived
   input/camera lag. Audio is ported via SDL3 with a lock-free SPSC ring buffer
   (~85 ms latency, matching ScriptProcessorNode quantum) (2026-12-07).

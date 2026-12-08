@@ -24,8 +24,14 @@ endif()
 if(NOT PIN_CLIENT_VERSION)
   message(FATAL_ERROR "deps/pins.env has no CLIENT_VERSION")
 endif()
+# Engine assets (generated C, static engine archives, Dawn) are published per
+# client version by upstream Weblox and are NOT re-hosted by this fork; only the
+# built rhyoblox host binary is released here.  Override
+# WEBLOX_ASSET_REPO if you mirror the engine assets yourself.
+set(WEBLOX_ASSET_REPO "kingdudely/Weblox"
+    CACHE STRING "GitHub repo that hosts the per-client-version engine assets")
 set(WEBLOX_RELEASE_BASE
-  "https://github.com/PollutedHub/rhyoblox/releases/download/${PIN_WASM_VERSION}")
+  "https://github.com/${WEBLOX_ASSET_REPO}/releases/download/${PIN_WASM_VERSION}")
 
 set(WEBLOX_ENGINE_MODE "prebuilt" CACHE STRING "prebuilt shared library or generated C source")
 set_property(CACHE WEBLOX_ENGINE_MODE PROPERTY STRINGS prebuilt source)

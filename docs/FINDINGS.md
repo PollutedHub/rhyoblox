@@ -2,6 +2,65 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Engine assets live upstream only; the fork must not point `WEBLOX_RELEASE_BASE` at itself (2026-12-08)
+
+Measured 2026-12-08 with ranged `GET` on
+`…/releases/download/version-aef21dbbee1e453e-RobloxWebClient/engine-windows-x64-static-o3.tar.zst`:
+
+| Repo | Status |
+| --- | --- |
+| `kingdudely/Weblox` | `206` (asset present) |
+| `PollutedHub/rhyoblox` | `404` (asset absent) |
+
+The rename changed `WEBLOX_RELEASE_BASE` to the fork, so `weblox_fetch_asset`
+failed at configure time with `file DOWNLOAD cannot compute hash on failed
+download / status: [22;"HTTP response code said error"]` from
+`cmake/FetchAsset.cmake:70`, called at `CMakeLists.txt:283`.
+
+Per-client-version engine assets (generated C, static engine archives) are
+published by upstream and are **not** re-hosted by this fork; only the built
+`rhyoblox` host binary is released here. `WEBLOX_RELEASE_BASE` is now derived
+from a new `WEBLOX_ASSET_REPO` cache variable defaulting to
+`kingdudely/Weblox`; set it only if you mirror the engine assets yourself.
+Renaming the fork must not rewrite engine-asset URLs.
+
+### Windows CI picked MinGW GCC over clang-cl, silently killing the ngtcp2 TLS backend (2026-12-08)
+
+On `windows-2022`, `C:\mingw64\bin` precedes the LLVM directories in the runner
+`PATH`, so a bare `cmake -G Ninja` resolved `cc` to `C:/mingw64/bin/cc.exe` and
+reported `The C compiler identification is GNU 14.2.0`. OpenSSL then failed to
+build, ngtcp2 came out with no TLS backend (`ngtcp2 TLS backend unavailable;
+connect() reports an error`), and the `WEBLOX_REQUIRE_WEBTRANSPORT=ON` guard at
+`cmake/Dependencies.cmake:470` correctly aborted the configure.
+
+**Fix**: `release-windows.yml` runs `ilammy/msvc-dev-cmd@v1` (arch x64) for the
+MSVC headers/lib paths, then passes `-DCMAKE_C_COMPILER=clang-cl
+-DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_LINKER=lld-link` explicitly. With that,
+clang 20.1.8 / LLD 20.1.8 is used and ngtcp2 builds its ossl crypto backend
+(`ngtcp2-build/crypto/ossl/ngtcp2_crypto_ossl.lib`). The guard firing is the
+intended behavior — it caught a real transport regression, not a false positive.
+
+Runner-provided versions measured 2026-12-08: Ninja 1.13.2 (pre-installed, no
+setup action needed), clang-cl 20.1.8, CMake 3.31.6, MSVC 14.44.35207.
+
+### GitHub Actions parses heredoc bodies inside `run:` as YAML (2026-12-08)
+
+`release-windows.yml` failed before any job started — the jobs API returned
+`{"total_count":0,"jobs":[]}` and the logs endpoint 404'd, with no step-level
+error anywhere. Cause: content inside a `run: |` block still has to parse as a
+YAML scalar, so heredoc lines beginning at column 0 are read as YAML. An em
+dash plus `===` underline tripped `could not find expected ':'`, and a release
+body with `**Download**` tripped `expected alphabetic or numeric character, but
+found '*'` (read as an alias).
+
+**Fix**: no column-0 heredocs in `run:`. The bundle quick-start text lives in
+the committed `README.txt` and is `cp`'d during packaging; release notes are
+built with indented `echo` lines into a tempfile passed via
+`gh release create --notes-file`. An empty `jobs` array plus a 404 on logs means
+workflow-level parse failure — validate locally with
+`python3 -c "import yaml;yaml.safe_load(open(PATH).read())"` rather than
+hunting for a failing step.
+
 ### Error Code 256 root cause: missing WebTransport in published bundle; fixed by live-settings auto-fetch (2026-12-08)
 
 The prebuilt Windows O3 bundle published before 2026-12-07 shipped without
