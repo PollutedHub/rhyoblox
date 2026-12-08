@@ -4,6 +4,7 @@
 #include "host.h"
 
 #include "asm_const.h"
+#include "crash_report.h"
 #include "prepare.h"
 #include "window.h"
 #include "gl.h"
@@ -435,6 +436,9 @@ int main(int argc, char** argv) {
   printf("RT_INIT\n");
   allocate_memory();
   printf("MEM=%llu\n", (unsigned long long)g_mem.size);
+  // After wasm_rt_init so it sits in front of the runtime's own handler; the
+  // 8 GiB span covers wasm32 guard pages, which are guest faults, not crashes.
+  weblox_crash_report_install(g_mem.data, 8ull << 30);
   weblox_asm_const_init();
 #ifdef WEBLOX_HAVE_SDL3
   weblox_fibers_init();

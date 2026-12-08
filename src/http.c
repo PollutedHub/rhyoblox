@@ -405,6 +405,7 @@ struct http_job {
   u32 fetch;                  /* start_fetch object, 0 for blocking GET */
   u32 cb_ready, cb_ok, cb_err;
   int is_join;
+  int retries;                /* I/O thread only: transient-error retries */
   int canceled;
   int done;
   int parked;
@@ -463,6 +464,67 @@ static int g_active_jobs;
 static int g_io_started;
 static int g_io_stop;
 
+/* A browser silently retries an idempotent request when the connection dies
+ * under it (a reused keep-alive socket the server already closed, an HTTP/2
+ * GOAWAY or REFUSED_STREAM).  curl reports those as transfer errors instead,
+ * and the engine then logs `HttpError: Unknown` and gives up on the asset:
+ * measured 2026-12-08, 102 of 421 fetches in one Windows run came back as
+ * code 0 within ~150-800 ms, in bursts, mostly contentdelivery.roblox.com.
+ * Retry GET/HEAD on connection-level failures only, on a fresh connection. */
+#define HTTP_MAX_RETRIES 2
+
+static int http_rc_transient(CURLcode rc) {
+  switch (rc) {
+    case CURLE_COULDNT_CONNECT:
+    case CURLE_SEND_ERROR:
+    case CURLE_RECV_ERROR:
+    case CURLE_GOT_NOTHING:
+    case CURLE_PARTIAL_FILE:
+    case CURLE_SSL_CONNECT_ERROR:
+    case CURLE_HTTP2:
+    case CURLE_HTTP2_STREAM:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+static int http_method_idempotent(const char* m) {
+  if (!m) return 1;
+  const char* ok[] = {"GET", "HEAD"};
+  for (size_t i = 0; i < sizeof ok / sizeof ok[0]; ++i) {
+    const char* a = m;
+    const char* b = ok[i];
+    while (*a && *b && ((*a | 0x20) == (*b | 0x20))) ++a, ++b;
+    if (!*a && !*b) return 1;
+  }
+  return 0;
+}
+
+/* I/O thread, job still active in g_multi.  Returns 1 if it was re-queued. */
+static int http_job_retry(http_job* job, CURL* easy, CURLcode rc) {
+  if (!http_rc_transient(rc) || job->retries >= HTTP_MAX_RETRIES ||
+      !http_method_idempotent(job->method))
+    return 0;
+  job_lock();
+  const int canceled = job->canceled;
+  job_unlock();
+  if (canceled) return 0;
+  curl_multi_remove_handle(g_multi, easy);
+  job->out.len = 0;
+  job->out.overflow = 0;
+  if (job->out.data) job->out.data[0] = 0;
+  job->resp_headers.len = 0;
+  job->resp_headers.overflow = 0;
+  if (job->resp_headers.data) job->resp_headers.data[0] = 0;
+  curl_easy_setopt(easy, CURLOPT_FRESH_CONNECT, 1L);
+  ++job->retries;
+  fprintf(stderr, "[http] retry %d/%d after curl error %d (%s): %s\n",
+          job->retries, HTTP_MAX_RETRIES, (int)rc, curl_easy_strerror(rc),
+          job->url ? job->url : "(null)");
+  return curl_multi_add_handle(g_multi, easy) == CURLM_OK;
+}
+
 static void http_io_main(void) {
   job_init();
   for (;;) {
@@ -499,17 +561,23 @@ static void http_io_main(void) {
       CURLMsg* msg = curl_multi_info_read(g_multi, &queued);
       if (!msg) break;
       if (msg->msg != CURLMSG_DONE) continue;
+      /* Copy everything out of `msg` first: it lives inside the easy handle,
+       * so it is freed by curl_multi_remove_handle/curl_easy_cleanup below.
+       * (The old code read msg->data.result after the cleanup.) */
+      CURL* easy = msg->easy_handle;
+      const CURLcode rc = msg->data.result;
       http_job* job = NULL;
-      curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, (char**)&job);
+      curl_easy_getinfo(easy, CURLINFO_PRIVATE, (char**)&job);
+      if (job && http_job_retry(job, easy, rc)) continue;
       long code = 0;
-      curl_easy_getinfo(msg->easy_handle, CURLINFO_RESPONSE_CODE, &code);
-      curl_multi_remove_handle(g_multi, msg->easy_handle);
-      curl_easy_cleanup(msg->easy_handle);
+      curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &code);
+      curl_multi_remove_handle(g_multi, easy);
+      curl_easy_cleanup(easy);
       if (!job) continue;
       job_lock();
       job->easy = NULL;
       job->code = code;
-      job->rc = msg->data.result;
+      job->rc = rc;
       job->done = 1;
       if (job->active) {
         job->active = 0;
@@ -712,8 +780,10 @@ static void http_job_wait(http_job* job) {
 // thread still owns the transfer; the owner thread drops the result when it
 // completes (the guest may reuse the address immediately).
 static void http_job_cancel(u32 fetch) {
+  job_lock();  /* the I/O thread reads `canceled` before retrying a job */
   for (http_job* job = g_jobs; job; job = job->next)
     if (job->fetch == fetch) job->canceled = 1;
+  job_unlock();
 }
 
 // ------------------------------------------------------------------ cookie --
@@ -1587,8 +1657,16 @@ static int http_finish_jobs(w2c_WebClient* inst) {
               data = 0;
           }
         }
-        fprintf(stderr, "[http] -> %ld %zu bytes in %.0f ms\n", code,
-                job->out.len, now_ms() - job->started_ms);
+        if (job->rc != CURLE_OK)
+          fprintf(stderr,
+                  "[http] -> %ld %zu bytes in %.0f ms (curl error %d: %s, "
+                  "%d retries) %s\n",
+                  code, job->out.len, now_ms() - job->started_ms,
+                  (int)job->rc, curl_easy_strerror(job->rc), job->retries,
+                  job->url);
+        else
+          fprintf(stderr, "[http] -> %ld %zu bytes in %.0f ms\n", code,
+                  job->out.len, now_ms() - job->started_ms);
         finish_fetch(job->fetch, data, job->out.data ? job->out.len : 0, code,
                      job->resp_headers.data, job->cb_ready, job->cb_ok,
                      job->cb_err);

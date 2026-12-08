@@ -1437,7 +1437,14 @@ static mco_result _mco_create_context(mco_coro* co, mco_desc* desc) {
   /* Initialize storage. */
   unsigned char* storage = (unsigned char*)storage_addr;
   /* Create the fiber. */
-  _mco_fiber* fib = (_mco_fiber*)CreateFiberEx(desc->stack_size, desc->stack_size, FIBER_FLAG_FLOAT_SWITCH, _mco_wrap_main, co);
+  /* rhyoblox patch: upstream commits the whole stack up front.  With
+     MCO_FIBER_COMMIT_SIZE the stack is only reserved and Windows commits it
+     on demand through the normal stack guard page, like a thread stack. */
+  size_t commit_size = desc->stack_size;
+#ifdef MCO_FIBER_COMMIT_SIZE
+  if((size_t)(MCO_FIBER_COMMIT_SIZE) < commit_size) commit_size = (size_t)(MCO_FIBER_COMMIT_SIZE);
+#endif
+  _mco_fiber* fib = (_mco_fiber*)CreateFiberEx(commit_size, desc->stack_size, FIBER_FLAG_FLOAT_SWITCH, _mco_wrap_main, co);
   if(!fib) {
     MCO_LOG("failed to create fiber");
     return MCO_MAKE_CONTEXT_ERROR;

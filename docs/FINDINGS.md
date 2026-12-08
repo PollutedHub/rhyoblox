@@ -2,6 +2,82 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Random crash on load / in game: native crash with no output; four host bugs fixed, reporter added (2026-12-08)
+
+Windows x64 O3 bundle, `version-aef21dbbee1e453e`, place 72858262610964, user
+log of 2026-12-08 20:41 (4,686 lines, console copy, head cut off). The run
+joined, the player moved, then the log just stops mid-stream (`[wt] datagram
+in 34 B`): no `[trap]`, no `[ws] recv error`, no abort text. A wasm trap
+always prints `[trap]` (`weblox_wasm_trap_notify`), so this was a crash in
+host-side native code, which until now printed nothing. Not reproduced here
+(no Windows machine, Wine unusable in the build sandbox); the fixes below are
+from reading the code against that log. **Status: open until a crash report
+from the new reporter comes back.**
+
+What the log does show, just before the end:
+
+- SignalR (`realtime-signalr.roblox.com/userhub`) got
+  `{"type":7,"error":"Connection closed with an error.","allowReconnect":true}`,
+  then the server's close frame (`invoke cb=153966` is onclose).
+- 102 of 421 `emscripten_fetch` completions were `-> 0 0 bytes` in
+  ~150-800 ms, in bursts, mostly `contentdelivery.roblox.com`; the engine
+  logs each as `HttpError: Unknown` and drops the mesh/sound.
+- 20 worker threads, each with a fiber root.
+
+Changes:
+
+1. **`src/crash_report.c` (new).** A vectored handler (installed after
+   `wasm_rt_init`, so it runs before WABT's) reports access violations outside
+   the 8 GiB guest window, illegal instructions, heap corruption and friends:
+   code, faulting address, `module+offset` (symbol names if a `.pdb` is
+   beside the exe), a 32-frame unwind, and `crash-<time>.dmp` + `.txt` next to
+   `WEBLOX_LOG_FILE` (else `%USERPROFILE%\rhyoblox`). It only reports; the
+   exception continues exactly as before. Guest OOB faults are skipped.
+   `WEBLOX_NO_CRASH_REPORT=1` disables it. It is first-chance, so a library
+   that catches its own access violation can produce a false report; the
+   report says `first-chance` vs `unhandled`.
+2. **`websocket.c`: callback re-entrancy.** onmessage/onclose/onerror can
+   delete the socket and open a new one (SignalR reconnects), and the new
+   socket takes the first free slot - the one being torn down. The pump then
+   ran `cleanup(w)` on the *new* socket and kept calling `curl_ws_recv` on a
+   freed handle after onmessage deleted the socket. Slots now carry a
+   generation; nothing touches a slot after a callback unless it is still the
+   same socket. `cleanup()` also frees a `WC_WS_FAKE` slot now.
+3. **`curl_multi_info_read` message used after free** (`http.c` I/O thread
+   and `websocket.c`). `msg` lives inside the easy handle; `http.c` read
+   `msg->data.result` *after* `curl_easy_cleanup`, on every finished request.
+   Both now copy `easy_handle`/`result` first.
+4. **HTTP retries.** GET/HEAD that fail with a connection-level curl error
+   (`COULDNT_CONNECT`, `SEND/RECV_ERROR`, `GOT_NOTHING`, `PARTIAL_FILE`,
+   `SSL_CONNECT_ERROR`, `HTTP2`, `HTTP2_STREAM`) are retried up to 2 times on a
+   fresh connection, as a browser does. Failed fetches now log the curl error
+   and the URL (`[http] -> 0 ... (curl error N: ...)`), so the cause of the
+   102 failures will be visible next run. `canceled` is now read/written under
+   the job lock.
+5. **Windows fiber stacks were fully committed.** minicoro picks its asm
+   switcher on clang/x64 Windows with `calloc` stacks; Windows `calloc`
+   commits every byte, so each guest fiber charged 128 MiB and each thread's
+   root 64 MiB to the commit limit (20 roots = 1.25 GiB), on top of the 4 GiB
+   guest memory `allocate_memory()` commits up front. When commit runs out
+   (other apps open, small page file) any `malloc` can fail and the process
+   dies without a trap - consistent with "sometimes crashes while loading".
+   `fibers.c` now uses minicoro's Windows-fiber backend with a patched
+   `CreateFiberEx(commit=256 KiB, reserve=64/128 MiB)`
+   (`deps/minicoro/minicoro.h`, `MCO_FIBER_COMMIT_SIZE`). Build with
+   `-DWEBLOX_FIBERS_ASM` to go back. Untested on Windows: if anything around
+   fibers regresses, that define is the first A/B.
+6. **Launcher.** `scripts/rhyoblox.ps1` now sets `WEBLOX_LOG_FILE` to
+   `%USERPROFILE%\rhyoblox\last-run.log` unless already set, and after a
+   non-zero exit prints the NTSTATUS in hex with a meaning (`0xC0000005`,
+   `0xC0000374`, `0xC0000409`, `0xC000012D`, ...), the last 40 log lines and
+   any new `crash-*` files. Heap-corruption and fail-fast exits bypass every
+   in-process handler, so the exit code is the only record of those.
+
+Not changed, worth knowing: `allocate_memory()` on Windows reserves only
+4 GiB (not 8 GiB) and commits all of it. If the engine archive was built with
+guard-page bounds checks, a guest access at `addr + offset >= 4 GiB` lands on
+whatever is mapped after the reservation instead of trapping.
+
 ### Diagnostic logging: default traces overran the console; gated them and added WEBLOX_LOG_FILE (2026-12-08)
 
 Three traces fired on the hot path and made every capture unusable — within

@@ -428,6 +428,7 @@ set(WEBLOX_HOST_SOURCES
   "${STUBS}"
   "${YYJSON_SOURCE}"
   src/mem.c src/imports.c src/asm_const.c src/time_js.c src/ua.c
+  src/crash_report.c
   src/misc_imports.c src/text_input.c src/websocket.c src/web_audio.c
   src/embind.c src/host_info.c src/prepare.c src/vfs.c
   ${HTTP_SOURCES} ${FIBER_SOURCES}

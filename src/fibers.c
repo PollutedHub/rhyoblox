@@ -9,6 +9,19 @@
 // Each pending resumption key belongs to one fiber record, exactly like the
 // `NativeFiber` map in the Windows-host reference.  A transfer consumes the
 // target's key and files the caller's key in its place.
+/* Windows: use OS fibers with reserve-only stacks.  minicoro's default there
+ * is its asm switcher with calloc()ed stacks, and on Windows calloc commits
+ * every byte: each guest fiber charged 128 MiB and each thread's root 64 MiB
+ * against the commit limit (RAM + page file) whether it was touched or not,
+ * on top of the 4 GiB guest memory.  ~20 worker roots alone are 1.25 GiB.
+ * Once the commit limit is hit, any malloc in the host or a library can fail
+ * and the process dies without a trap.  CreateFiberEx with a small commit
+ * keeps the same 64/128 MiB reservations but commits pages as they are used.
+ * Build with -DWEBLOX_FIBERS_ASM to get the old behaviour back. */
+#if defined(_WIN32) && !defined(WEBLOX_FIBERS_ASM)
+#define MCO_USE_FIBERS
+#define MCO_FIBER_COMMIT_SIZE (256u * 1024u)
+#endif
 #define MINICORO_IMPL
 #include "minicoro.h"
 

@@ -39,6 +39,7 @@ typedef struct {
   u32 onopen, onerror, onclose, onmessage;
   u32 user_open, user_error, user_close, user_message;
   u32 handle; /* value the engine passed back to the callback */
+  u32 gen;    /* changes every time the slot is (re)used; see alive() */
   int state; /* 0 free, 1 connecting, 2 open, 3 closing */
   int fake;  /* WC_WS_FAKE diagnostic: open without curl */
   int fake_opened;
@@ -49,6 +50,14 @@ typedef struct {
 } ws_t;
 
 static ws_t g_ws[WS_MAX];
+static u32 g_ws_gen;
+
+/* Every engine callback can re-enter this file: SignalR deletes the socket
+ * from onclose/onerror and may open a new one (it reconnects when the server
+ * says allowReconnect), and that new socket takes the first free slot, which
+ * is usually the one being torn down.  After a callback returns, the slot is
+ * only still ours if it is in use and its generation did not change. */
+static int alive(const ws_t* w, u32 gen) { return w->state && w->gen == gen; }
 #if WEBLOX_HAVE_WS
 static CURLM* g_multi;
 #endif
@@ -101,9 +110,11 @@ static void free_event(u32 p) {
 
 static void cleanup(ws_t* w) {
 #if WEBLOX_HAVE_WS
-  if (!w->easy) return;
-  if (w->added && g_multi) curl_multi_remove_handle(g_multi, w->easy);
-  curl_easy_cleanup(w->easy);
+  /* A fake (WC_WS_FAKE) socket has no easy handle but still owns the slot. */
+  if (w->easy) {
+    if (w->added && g_multi) curl_multi_remove_handle(g_multi, w->easy);
+    curl_easy_cleanup(w->easy);
+  }
 #endif
   free(w->url);
   free(w->msg);
@@ -167,12 +178,13 @@ static void log_message(ws_t* w) {
           w->msg_text, preview);
 }
 
-static void deliver_message(ws_t* w) {
+static int deliver_message(ws_t* w) {
+  const u32 gen = w->gen;
   log_message(w);
   u32 ev = alloc_socket_event(w);
   if (!ev) {
     w->msg_len = 0;
-    return;
+    return 1;
   }
   u32 payload = 0;
   size_t len = w->msg_len + (w->msg_text ? 1 : 0);
@@ -196,10 +208,16 @@ static void deliver_message(ws_t* w) {
   invoke(w->onmessage, w->user_message, ev);
   if (payload && weblox_instance) w2c_WebClient_free(weblox_instance, payload);
   free_event(ev);
+  /* The handler may have deleted this socket (its buffers are freed) or a
+   * new socket may now own the slot: touch nothing in either case. */
+  if (!alive(w, gen)) return 0;
   w->msg_len = 0;
   w->msg_text = 0;
+  return 1;
 }
 
+/* 1: buffered/delivered, 0: error (caller reports it), -1: the socket was
+ * deleted or replaced by the message handler (caller must stop using it). */
 static int append_message(ws_t* w, const void* data, size_t len, int text,
                           int fin) {
   if (w->msg_len + len > WS_MSG_MAX) {
@@ -212,7 +230,7 @@ static int append_message(ws_t* w, const void* data, size_t len, int text,
   w->msg = p;
   memcpy(w->msg + w->msg_len, data, len);
   w->msg_len += len;
-  if (fin) deliver_message(w);
+  if (fin && !deliver_message(w)) return -1;
   return 1;
 }
 
@@ -255,6 +273,8 @@ u32 w2c_env_emscripten_websocket_new(struct w2c_env* env, u32 attrs) {
   ws_t* w = &g_ws[slot];
   memset(w, 0, sizeof *w);
   w->handle = (u32)(slot + 1);
+  if (++g_ws_gen == 0) ++g_ws_gen;
+  w->gen = g_ws_gen;
   if (getenv("WC_WS_FAKE")) {
     w->fake = 1;
     w->state = 2;
@@ -461,10 +481,13 @@ void weblox_websocket_pump(void) {
     int left = 0;
     while ((msg = curl_multi_info_read(g_multi, &left))) {
       if (msg->msg != CURLMSG_DONE) continue;
+      /* `msg` does not survive curl_multi_remove_handle: copy it first. */
+      CURL* const done_easy = msg->easy_handle;
+      const CURLcode result = msg->data.result;
       for (int i = 0; i < WS_MAX; ++i) {
         ws_t* w = &g_ws[i];
-        if (w->easy != msg->easy_handle) continue;
-        if (msg->data.result != CURLE_OK) {
+        if (w->easy != done_easy) continue;
+        if (result != CURLE_OK) {
           curl_multi_remove_handle(g_multi, w->easy);
           w->added = 0;
         }
@@ -472,7 +495,7 @@ void weblox_websocket_pump(void) {
         // removing it detaches data->conn, and curl_ws_recv then answers
         // CURLE_BAD_FUNCTION_ARGUMENT (43) on its very first call.  Measured
         // with libcurl 8.14.1; cleanup() removes it when the socket is freed.
-        if (msg->data.result == CURLE_OK) {
+        if (result == CURLE_OK) {
           w->state = 2;
           fprintf(stderr, "[ws] open %s (open=%u msg=%u err=%u close=%u)\n",
                   w->url ? w->url : "(null)", w->onopen, w->onmessage,
@@ -481,13 +504,17 @@ void weblox_websocket_pump(void) {
           invoke(w->onopen, w->user_open, ev);
           free_event(ev);
         } else {
-          w->state = 0;
+          /* Stay addressable while onerror runs (the engine deletes the
+           * socket from it); only clean up if nobody did, and never clean up
+           * a new socket that reused the slot. */
+          w->state = 3;
+          const u32 gen = w->gen;
           long http = 0;
           curl_easy_getinfo(w->easy, CURLINFO_RESPONSE_CODE, &http);
           fprintf(stderr, "[ws] error %d (http %ld) %s\n",
-                  (int)msg->data.result, http, w->url ? w->url : "(null)");
+                  (int)result, http, w->url ? w->url : "(null)");
           fire_error(w);
-          cleanup(w);
+          if (alive(w, gen)) cleanup(w);
         }
         break;
       }
@@ -497,8 +524,9 @@ void weblox_websocket_pump(void) {
   for (int i = 0; i < WS_MAX; ++i) {
     ws_t* w = &g_ws[i];
     if (w->state != 2 && w->state != 3) continue;
+    const u32 gen = w->gen;
     char buf[16384];
-    for (;;) {
+    while (alive(w, gen)) {
       size_t got = 0;
       const struct curl_ws_frame* meta = NULL;
       CURLcode rc = curl_ws_recv(w->easy, buf, sizeof buf, &got, &meta);
@@ -507,7 +535,7 @@ void weblox_websocket_pump(void) {
         fprintf(stderr, "[ws] recv error %d (%s)\n", (int)rc,
                 curl_easy_strerror(rc));
         fire_error(w);
-        cleanup(w);
+        if (alive(w, gen)) cleanup(w);
         break;
       }
       if (!meta) break;
@@ -521,8 +549,10 @@ void weblox_websocket_pump(void) {
           if (rn > sizeof reason - 1) rn = sizeof reason - 1;
           memcpy(reason, buf + 2, rn);
         }
+        fprintf(stderr, "[ws] closed by server code=%u %s\n", code,
+                w->url ? w->url : "(null)");
         fire_close(w, 1, code, reason);
-        cleanup(w);
+        if (alive(w, gen)) cleanup(w);
         break;
       }
       if (meta->flags & CURLWS_PING) {
@@ -532,9 +562,11 @@ void weblox_websocket_pump(void) {
       }
       int text = (meta->flags & CURLWS_TEXT) != 0;
       int fin = meta->bytesleft == 0;
-      if (!append_message(w, buf, got, text, fin)) {
+      const int appended = append_message(w, buf, got, text, fin);
+      if (appended < 0) break;  // handler deleted or replaced the socket
+      if (!appended) {
         fire_error(w);
-        cleanup(w);
+        if (alive(w, gen)) cleanup(w);
         break;
       }
     }

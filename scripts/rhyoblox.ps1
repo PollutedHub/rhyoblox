@@ -107,5 +107,49 @@ if ($needUpdate) {
 if (-not (Test-Path $Exe)) { throw "rhyoblox.exe not found at $Exe" }
 
 # --- launch ----------------------------------------------------------------
+# The host writes its own log (unbuffered) so a crash never loses the tail the
+# way the console scrollback did. Set WEBLOX_LOG_FILE yourself to move it.
+if (-not $env:WEBLOX_LOG_FILE) { $env:WEBLOX_LOG_FILE = Join-Path $Root "last-run.log" }
 Write-Host "Launching rhyoblox - place $PlaceId" -ForegroundColor Cyan
+Write-Host "Log: $env:WEBLOX_LOG_FILE" -ForegroundColor Gray
+$started = Get-Date
 & $Exe --place-id $PlaceId --roblosecurity $Cookie
+$rawExit = $LASTEXITCODE
+
+# --- exit report -----------------------------------------------------------
+# A native crash ends the process with an NTSTATUS code and no message of its
+# own; decoding it here is the difference between "it just closed" and a lead.
+if ($null -ne $rawExit -and $rawExit -ne 0) {
+  $code = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$rawExit), 0)
+  $hex = "0x{0:X8}" -f $code
+  $known = @{
+    "0x00000002" = "bad command-line option";
+    "0x00000003" = "startup failed (see the log)";
+    "0xC0000005" = "ACCESS_VIOLATION - host code touched bad memory";
+    "0xC00000FD" = "STACK_OVERFLOW";
+    "0xC0000374" = "HEAP_CORRUPTION - memory was freed twice or written past its end";
+    "0xC0000409" = "STACK_BUFFER_OVERRUN / fail-fast (often heap corruption or an invalid CRT call)";
+    "0xC0000017" = "NO_MEMORY - Windows ran out of commit (RAM + page file)";
+    "0xC000012D" = "COMMITMENT_LIMIT - Windows ran out of commit (RAM + page file)";
+    "0xC0000135" = "DLL_NOT_FOUND - a DLL is missing from the bundle";
+    "0xC000001D" = "ILLEGAL_INSTRUCTION";
+    "0x40010004" = "killed (window closed / Task Manager)";
+    "0xC000013A" = "Ctrl+C";
+  }
+  # String keys: PowerShell reads 0xC0000005 as a negative Int32.
+  $what = if ($known.ContainsKey($hex)) { $known[$hex] } else { "unknown" }
+  Write-Host ""
+  Write-Host "rhyoblox exited with $hex ($what) after $([int]((Get-Date) - $started).TotalSeconds) s" -ForegroundColor Red
+  if (Test-Path $env:WEBLOX_LOG_FILE) {
+    Write-Host "--- last 40 log lines ($env:WEBLOX_LOG_FILE) ---" -ForegroundColor Gray
+    Get-Content $env:WEBLOX_LOG_FILE -Tail 40
+  }
+  $logDir = Split-Path -Parent $env:WEBLOX_LOG_FILE
+  $reports = Get-ChildItem -Path $logDir -Filter "crash-*" -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -ge $started }
+  if ($reports) {
+    Write-Host "Crash report files:" -ForegroundColor Yellow
+    $reports | ForEach-Object { Write-Host "  $($_.FullName)" }
+  }
+  Write-Host "Send the exit code, last-run.log and any crash-* files." -ForegroundColor Yellow
+}
