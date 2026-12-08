@@ -67,6 +67,16 @@ static volatile int g_scheduled = 1;
 // the CPU allows calls the engine thousands of times per second instead of
 // once per millisecond, which changes frame pacing and starves worker threads.
 static Uint64 g_last_turn_ns;
+/* Optional frame cap (--fps-cap / --background-fps): the shortest time
+ * between two engine turns.  0 keeps the page's own pacing (a turn at most
+ * every 1 ms, the engine schedules its frames itself). */
+static Uint64 g_turn_interval_ns;
+static Uint64 g_next_turn_ns;
+
+void weblox_deferred_set_turn_interval_ns(unsigned long long ns) {
+  if (ns != g_turn_interval_ns) g_next_turn_ns = 0;
+  g_turn_interval_ns = ns;
+}
 // The browser only starts rAF turns after the page has configured the client.
 // Running main_loop_iteration re-entrantly from a mailbox await inside
 // wasm_call_ctors hits abort_js because the engine is not initialised yet.
@@ -528,8 +538,18 @@ int weblox_deferred_pump(w2c_WebClient* inst) {
                SDL_GetTicksNS() - g_last_turn_ns < 1000000ull) {
       // A turn ran less than a millisecond ago; WebClient.js would still be
       // waiting in its 1 ms timer.  Callbacks and mailbox work above still run.
+    } else if (g_turn_interval_ns && g_next_turn_ns &&
+               SDL_GetTicksNS() < g_next_turn_ns) {
+      // FPS cap: not this turn's slot yet.  Mailbox and callbacks still run.
     } else {
       g_last_turn_ns = SDL_GetTicksNS();
+      if (g_turn_interval_ns) {
+        /* Keep a steady cadence: the next slot follows the previous one, and
+         * a turn that ran long does not make the next one wait a full slot. */
+        if (!g_next_turn_ns || g_last_turn_ns - g_next_turn_ns > g_turn_interval_ns)
+          g_next_turn_ns = g_last_turn_ns;
+        g_next_turn_ns += g_turn_interval_ns;
+      }
       turn_ctx* ctx = calloc(1, sizeof *ctx);
       if (ctx) {
         ctx->inst = inst;

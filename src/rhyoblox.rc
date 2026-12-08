@@ -1,0 +1,4 @@
+// Windows resources for rhyoblox.exe: the app icon (the Rhyolite logo).
+// SDL3 uses the executable's first icon for its windows, so this one resource
+// gives the exe, the taskbar button and the window the same icon.
+1 ICON "../assets/rhyoblox.ico"

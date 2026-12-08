@@ -38,6 +38,11 @@ bool webgpu_surface_active(void);
 
 // Number of frames webgpu_present() has put on the native surface.
 u64 webgpu_presents(void);
+/* 1 once the GPU device was lost (not by our own shutdown). */
+int webgpu_device_lost(void);
+/* Time and counts of shader/pipeline creation since the last call; resets. */
+void webgpu_take_create_stats(unsigned long long* ns, unsigned* shaders,
+                              unsigned* pipelines);
 /* Live engine-visible WebGPU objects, and how many emwgpuDelete released or
  * could not release (no known type), for the periodic [health] line. */
 void webgpu_object_stats(unsigned* live, unsigned long long* released,

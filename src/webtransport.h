@@ -43,6 +43,10 @@ typedef struct {
 
 void weblox_wt_get_dgram_stats(weblox_wt_dgram_stats* out);
 
+// Print the [net] health line(s): per-connection stream/ring totals and a
+// WARNING for any server stream whose data has stopped reaching the engine.
+void weblox_wt_net_report(void);
+
 // Strip the one-byte WebTransport datagram prefix.  Returns 1 when `data` is a
 // framed RbxTransport datagram, 0 when it is too short or the prefix is not the
 // CONNECT stream's zero.  `payload`/`payload_len` are optional outputs.

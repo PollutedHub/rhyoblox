@@ -55,6 +55,7 @@ static u32 g_user_data[CB_COUNT];
 /* document.visibilityState: a window is visible until it is minimized or
  * hidden, and visible again once it is restored or shown. */
 static int g_visible = 1;
+static int g_focused = 1;
 /* A keydown that arrives while no text box is focused can open one (`/` or
  * Enter).  The WM_CHAR that follows belongs to that same physical key, and the
  * browser never inserts it into the brand-new input, so drop exactly one text
@@ -863,6 +864,7 @@ static void pump_sdl_events(void) {
         put_str_at(at, offsetof(EmsFocus, nodeName), "canvas", 128);
         put_str_at(at, offsetof(EmsFocus, id), "canvas", 128);
         bool gained = event.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
+        g_focused = gained ? 1 : 0;
         if (!gained) {
           /* The browser drops focus, pointer lock and any IME composition
            * when the page loses focus; do the same instead of leaving the
@@ -1059,8 +1061,21 @@ bool weblox_window_init(int width, int height) {
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
   SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
   SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
-  g_window = SDL_CreateWindow("rhyoblox", g_width, g_height,
-                              SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+  /* --title (WEBLOX_TITLE) names the window, e.g. after the account, so a
+   * launcher can tell several clients apart.  --headless (WEBLOX_HEADLESS)
+   * keeps the window hidden: the engine still runs and renders into the
+   * surface, nothing is shown. */
+  const char* title_opt = getenv("WEBLOX_TITLE");
+  char title[256];
+  if (title_opt && *title_opt)
+    snprintf(title, sizeof title, "%s - rhyoblox", title_opt);
+  else
+    snprintf(title, sizeof title, "rhyoblox");
+  const char* headless_opt = getenv("WEBLOX_HEADLESS");
+  const int headless = headless_opt && *headless_opt && strcmp(headless_opt, "0") != 0;
+  SDL_WindowFlags wflags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
+  if (headless) wflags |= SDL_WINDOW_HIDDEN;
+  g_window = SDL_CreateWindow(title, g_width, g_height, wflags);
   if (!g_window) {
     fprintf(stderr, "[window] SDL_CreateWindow failed: %s\n", SDL_GetError());
     return false;
@@ -1100,7 +1115,13 @@ bool weblox_window_init(int width, int height) {
     if (native) webgpu_create_surface(native, display);
   }
 #endif
-  SDL_ShowWindow(g_window);
+  if (headless) {
+    g_visible = 0;
+    g_focused = 0;
+    fprintf(stderr, "[window] headless: window stays hidden\n");
+  } else {
+    SDL_ShowWindow(g_window);
+  }
   g_ready = 1;
   fprintf(stderr, "[window] SDL3 GLES window %dx%d ready\n", g_width, g_height);
   return true;
@@ -1241,6 +1262,10 @@ void* weblox_window_handle(void) {
 }
 
 bool weblox_window_should_close(void) { return g_should_close != 0; }
+
+void weblox_window_request_close(void) { g_should_close = 1; }
+
+bool weblox_window_active(void) { return g_visible && g_focused; }
 
 void weblox_window_shutdown(void) {
 #if defined(WEBLOX_HAVE_SDL3)

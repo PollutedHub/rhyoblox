@@ -66,6 +66,14 @@ The option names are the ones `~/Boblox` and `~/Rum` use:
 | --- | --- |
 | `--place-id N` | place to join (default `189707`) |
 | `--roblosecurity V` | a `.ROBLOSECURITY` value, or a `.ROBLOSECURITY=` header; `$ROBLOX_ROBLOSECURITY` also works |
+| `--job-id ID` | join that server (game instance id) |
+| `--window-size WxH` | initial window size |
+| `--fps-cap N` / `--background-fps N` | frame caps (0 = off); background applies while unfocused or minimised |
+| `--headless` | hidden window, no audio, low priority, 10 fps unless capped |
+| `--mute` | no audio |
+| `--title TEXT` | window title (e.g. the account) |
+| `--status-file PATH` | JSON status every 2 s for a launcher |
+| `--exit-on-leave` | close when the game leaves (opt-in) |
 | `--self-test` | instantiate the engine, check the asset list, print `SMOKE_OK`, exit |
 | `--input-test` | run the DOM keyboard/text-input contract test, print `INPUT_OK`, exit |
 | `--version` | build commit, client version and engine pin |
@@ -75,7 +83,7 @@ With no `--self-test` or `--input-test` the client runs until the window closes 
 `WEBLOX_RUN_MS` and `WEBLOX_RUN_TURNS` bound a run; every `WC_*` variable still
 configures it, and a flag is only a spelling for the variable it sets
 (`--place-id` → `WC_PLACE`, `--roblosecurity` → `WC_COOKIE`). Exit codes: 0
-success, 2 bad option, 3 startup failed.
+success, 2 bad option, 3 startup failed, 7 GPU device lost.
 
 `rhyoblox --version` prints the commit the binary was built from, because the
 host has no version of its own:
@@ -208,6 +216,10 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- `[net]` health line names a stalled WebTransport stream (the intermittent
+  "actions do nothing" bug); new options `--job-id`, `--window-size`,
+  `--fps-cap`, `--background-fps`, `--headless`, `--mute`, `--title`,
+  `--status-file`, `--exit-on-leave`; exit code 7 = GPU lost (2026-12-08).
 - `emwgpuDelete` never released Dawn objects, so D3D12 ran out of memory and
   the device was lost after a few minutes; deletes now release by type, the
   object table is a hash, plumbing traces need `WEBLOX_TRACE=1`, and a

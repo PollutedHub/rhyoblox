@@ -10,6 +10,8 @@
 #endif
 
 #include "asm_const.h"
+#include "status.h"
+#include "window.h"
 #include "guest.h"
 #include "abort_debug.h"
 #include "deferred.h"
@@ -197,17 +199,28 @@ static double eval_args(u32 key, const Arg* a, int n) {
       return 0.0;
     case 9099832:                                   /* onExperienceJoined */
       fprintf(stderr, "[asm] EXPERIENCE JOINED\n");
+      weblox_status_set_state("in-game");
       return 0.0;
     case 9099052:                                   /* onExperienceLeft */
       fprintf(stderr, "[asm] EXPERIENCE LEFT\n");
+      weblox_status_set_state("left");
       return 0.0;
     case 9099595:                                   /* loading screen removed */
       fprintf(stderr, "[asm] loading screen removed\n");
+      weblox_status_set_state("in-game");
       return 0.0;
     case 9099902:                                   /* leave */
     case 9099404:                                   /* native exit */
     case 9099461:                                   /* native exit */
+      /* The page navigates away (Leave Game / the engine's own exit); there
+       * is nothing left to show, so end the client like closing the tab.
+       * Only with --exit-on-leave (WEBLOX_EXIT_ON_LEAVE). */
       fprintf(stderr, "[asm] exit (%u)\n", key);
+      if (getenv("WEBLOX_EXIT_ON_LEAVE")) {
+        weblox_status_set_state("left");
+        weblox_status_set_exit(0, "left the game");
+        weblox_window_request_close();
+      }
       return 0.0;
     case 9119097:                                   /* CORS header warning */
       fprintf(stderr, "[asm] cors: non-allowlisted header %s\n",
@@ -285,9 +298,22 @@ static double eval_args(u32 key, const Arg* a, int n) {
               n > 2 ? guest_str(a[2].v.p) : "",
               n > 3 ? arg_int(&a[3]) : -1,
               n > 4 ? arg_int(&a[4]) : -1);
+      if (n > 0 && a[0].v.i) {
+        /* A join/teleport failure the page would show as an error screen:
+         * keep the message for the launcher (status file exit_reason). */
+        char why[256];
+        snprintf(why, sizeof why, "%s failed: %s (error %d)",
+                 n > 1 && a[1].v.i == 2 ? "teleport" : "join",
+                 n > 2 ? guest_str(a[2].v.p) : "", n > 3 ? arg_int(&a[3]) : -1);
+        weblox_status_set_state("join-failed");
+        weblox_status_set_exit(-1, why);
+      } else if (!strcmp(weblox_status_state(), "starting")) {
+        weblox_status_set_state("loading");
+      }
       return 0.0;
     case 9166949:
       fprintf(stderr, "[asm] EXPERIENCE JOINED\n");
+      weblox_status_set_state("in-game");
       return 0.0;
     case 9186568:
       /* `Gr[9186568]` is
@@ -301,9 +327,11 @@ static double eval_args(u32 key, const Arg* a, int n) {
       return 0.0;
     case 9166117:
       fprintf(stderr, "[asm] EXPERIENCE LEFT\n");
+      weblox_status_set_state("left");
       return 0.0;
     case 9166183:
       fprintf(stderr, "[asm] loading screen removed\n");
+      weblox_status_set_state("in-game");
       return 0.0;
     case 9167019:
       fprintf(stderr, "[asm] main entered\n");
@@ -316,7 +344,15 @@ static double eval_args(u32 key, const Arg* a, int n) {
     case 9166842:
     case 9167184:
     case 9167235:
+      /* The page leaves (Leave Game, or the engine's own exit): nothing is
+       * left to show, so end like closing the tab.  Only with --exit-on-leave
+       * (WEBLOX_EXIT_ON_LEAVE); by default it logs and runs on as before. */
       fprintf(stderr, "[asm] exit request (%u)\n", key);
+      if (getenv("WEBLOX_EXIT_ON_LEAVE")) {
+        weblox_status_set_state("left");
+        weblox_status_set_exit(0, "left the game");
+        weblox_window_request_close();
+      }
       return 0.0;
     case 9187131: return (double)random_u32();       /* getRandomValue */
     case 9187167: return 0.0;                        /* install random helper */

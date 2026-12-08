@@ -65,4 +65,7 @@ void weblox_thread_maybe_init_main(w2c_WebClient* inst);
 // still reads it).
 int weblox_threads_live(void);
 
+/* Minimum time between engine turns (an FPS cap); 0 = uncapped. */
+void weblox_deferred_set_turn_interval_ns(unsigned long long ns);
+
 #endif

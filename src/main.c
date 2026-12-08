@@ -6,6 +6,7 @@
 #include "asm_const.h"
 #include "wasm-rt-impl.h"
 #include "crash_report.h"
+#include "status.h"
 #include "prepare.h"
 #include "window.h"
 #include "gl.h"
@@ -29,6 +30,20 @@
 #include <time.h>
 
 static int g_no_audio;
+static int g_exit_code;  /* what the process returns: see print_usage */
+
+static int env_flag(const char* name) {
+  const char* v = getenv(name);
+  return v && *v && strcmp(v, "0") != 0;
+}
+
+static int env_int(const char* name, int fallback) {
+  const char* v = getenv(name);
+  if (!v || !*v) return fallback;
+  char* end = NULL;
+  const long n = strtol(v, &end, 10);
+  return (end != v && !*end && n >= 0 && n <= 1000) ? (int)n : fallback;
+}
 
 #ifdef _WIN32
 #include <windows.h>
@@ -92,7 +107,14 @@ static long long g_health_gap_max_ns;
 static unsigned g_health_frames, g_health_hitches, g_health_freezes;
 static long long g_health_gap_sum_ns;
 
+/* Same numbers over the 2 s status-file window. */
+static unsigned g_status_frames;
+static long long g_status_gap_sum_ns, g_status_gap_max_ns;
+
 static void health_note_frame(long long gap_ns) {
+  ++g_status_frames;
+  g_status_gap_sum_ns += gap_ns;
+  if (gap_ns > g_status_gap_max_ns) g_status_gap_max_ns = gap_ns;
   ++g_health_frames;
   g_health_gap_sum_ns += gap_ns;
   if (gap_ns > g_health_gap_max_ns) g_health_gap_max_ns = gap_ns;
@@ -158,9 +180,40 @@ static void health_print(long long now, long long t0) {
   if (sys_free >= 0.0 && sys_free < 1.0)
     fprintf(stderr, "[health] WARNING: Windows has %.2f GB of commit left; "
                     "allocations will start failing\n", sys_free);
+  weblox_wt_net_report();
   g_health_gap_max_ns = 0;
   g_health_frames = g_health_hitches = g_health_freezes = 0;
   g_health_gap_sum_ns = 0;
+}
+
+static void status_write_now(long long now, long long t0, int fps_cap,
+                             int headless) {
+  weblox_status_numbers n;
+  memset(&n, 0, sizeof n);
+  const double secs = 2.0;
+  n.fps = g_status_frames / secs;
+  n.frame_avg_ms = g_status_frames
+      ? (double)g_status_gap_sum_ns / g_status_frames / 1e6 : 0.0;
+  n.frame_worst_ms = (double)g_status_gap_max_ns / 1e6;
+  double sys_free = 0;
+  health_memory(&n.mem_ws_gb, &n.mem_commit_gb, &sys_free);
+  unsigned long long released = 0, unreleased = 0;
+  webgpu_object_stats(&n.gpu_live, &released, &unreleased);
+#ifdef WEBLOX_USE_HTTP
+  unsigned long retries = 0;
+  int active = 0;
+  weblox_http_counters(&n.http_ok, &n.http_failed, &retries, &active);
+#endif
+#ifdef WEBLOX_HAVE_SDL3
+  n.threads = weblox_threads_live();
+#endif
+  n.traps = (long)g_trap_count;
+  n.fps_cap = fps_cap;
+  n.headless = headless;
+  n.uptime_s = (now - t0) / 1000000000LL;
+  weblox_status_write(&n);
+  g_status_frames = 0;
+  g_status_gap_sum_ns = g_status_gap_max_ns = 0;
 }
 
 /* Host pumps call engine callbacks (input events, WebGPU completions, audio,
@@ -215,6 +268,7 @@ static void guarded_pump(const char* what, void (*fn)(void)) {
 
 #define WEBLOX_EXIT_USAGE 2
 #define WEBLOX_EXIT_STARTUP 3
+#define WEBLOX_EXIT_GPU_LOST 7
 
 static int set_env(const char* name, const char* value) {
 #if defined(_WIN32)
@@ -271,6 +325,17 @@ static void print_usage(const char* program) {
       "  --place-id N          place to join (default 189707)\n"
       "  --roblosecurity V     .ROBLOSECURITY value, or a \".ROBLOSECURITY=\"\n"
       "                        header (or $ROBLOX_ROBLOSECURITY)\n"
+      "  --job-id ID           join this server (a game instance id)\n"
+      "  --window-size WxH     initial window size, e.g. 1280x720\n"
+      "  --fps-cap N           at most N engine frames per second (0 = off)\n"
+      "  --background-fps N    frame cap while the window is unfocused or\n"
+      "                        minimised (0 = same as --fps-cap)\n"
+      "  --headless            hidden window, no audio, low priority, 10 fps\n"
+      "                        unless --fps-cap says otherwise\n"
+      "  --mute                no audio\n"
+      "  --title TEXT          window title, e.g. the account name\n"
+      "  --status-file PATH    rewrite PATH with a JSON status every 2 s\n"
+      "  --exit-on-leave       close when the game leaves (Leave Game)\n"
       "  --self-test           instantiate the engine, check that the asset\n"
       "                        list is findable, print SMOKE_OK and exit\n"
       "  --input-test          run the DOM keyboard/text-input contract test\n"
@@ -278,7 +343,8 @@ static void print_usage(const char* program) {
       "  --version             print the build stamp and engine pin\n"
       "  --help, -h            show this help\n"
       "\n"
-      "Exit codes: 0 success, 2 bad option, 3 startup failed.\n",
+      "Exit codes: 0 success (window closed or left the game), 2 bad option,\n"
+      "3 startup failed, 7 GPU device lost.\n",
       p);
 }
 
@@ -380,6 +446,90 @@ static int parse_args(int argc, char** argv, cli_options* opt) {
       scrub(value);
       if (!ok) {
         fprintf(stderr, "could not apply --roblosecurity\n");
+        return WEBLOX_EXIT_USAGE;
+      }
+      continue;
+    }
+    /* Flags without a value. */
+    {
+      static const struct { const char* flag; const char* env; } bare[] = {
+          {"--headless", "WEBLOX_HEADLESS"},
+          {"--mute", "WEBLOX_NO_AUDIO"},
+          {"--exit-on-leave", "WEBLOX_EXIT_ON_LEAVE"},
+      };
+      int handled = 0;
+      for (size_t k = 0; k < sizeof bare / sizeof bare[0]; ++k) {
+        if (strcmp(name, bare[k].flag)) continue;
+        if (value) {
+          fprintf(stderr, "%s takes no value\n", name);
+          return WEBLOX_EXIT_USAGE;
+        }
+        if (!set_env(bare[k].env, "1")) {
+          fprintf(stderr, "could not apply %s\n", name);
+          return WEBLOX_EXIT_USAGE;
+        }
+        handled = 1;
+      }
+      if (handled) continue;
+    }
+    /* Flags with a value; each only sets the variable the host reads. */
+    if (!strcmp(name, "--job-id") || !strcmp(name, "--window-size") ||
+        !strcmp(name, "--fps-cap") || !strcmp(name, "--background-fps") ||
+        !strcmp(name, "--title") || !strcmp(name, "--status-file")) {
+      if (!value) {
+        if (i + 1 >= argc) {
+          fprintf(stderr, "%s needs a value\n", name);
+          return WEBLOX_EXIT_USAGE;
+        }
+        value = argv[++i];
+      }
+      const char* env = NULL;
+      if (!strcmp(name, "--job-id")) {
+        size_t len = strlen(value);
+        int ok = len > 0 && len <= 64;
+        for (const char* c = value; ok && *c; ++c)
+          ok = (*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f') ||
+               (*c >= 'A' && *c <= 'F') || *c == '-';
+        if (!ok) {
+          fprintf(stderr, "invalid --job-id: expected a server id\n");
+          return WEBLOX_EXIT_USAGE;
+        }
+        env = "WC_JOB_ID";
+      } else if (!strcmp(name, "--window-size")) {
+        int w = 0, h = 0;
+        char extra = 0;
+        if (sscanf(value, "%dx%d%c", &w, &h, &extra) != 2 || w < 320 ||
+            h < 240 || w > 7680 || h > 4320) {
+          fprintf(stderr, "invalid --window-size: expected WxH, 320x240 to "
+                          "7680x4320\n");
+          return WEBLOX_EXIT_USAGE;
+        }
+        env = "WC_WINDOW_SIZE";
+      } else if (!strcmp(name, "--fps-cap") ||
+                 !strcmp(name, "--background-fps")) {
+        errno = 0;
+        char* end = NULL;
+        const long n = strtol(value, &end, 10);
+        if (errno || end == value || *end || n < 0 || n > 1000) {
+          fprintf(stderr, "invalid %s: expected 0 to 1000\n", name);
+          return WEBLOX_EXIT_USAGE;
+        }
+        env = !strcmp(name, "--fps-cap") ? "WEBLOX_FPS_CAP" : "WEBLOX_BG_FPS";
+      } else if (!strcmp(name, "--title")) {
+        if (strlen(value) > 200) {
+          fprintf(stderr, "invalid --title: at most 200 characters\n");
+          return WEBLOX_EXIT_USAGE;
+        }
+        env = "WEBLOX_TITLE";
+      } else {
+        if (!*value || strlen(value) > 900) {
+          fprintf(stderr, "invalid --status-file\n");
+          return WEBLOX_EXIT_USAGE;
+        }
+        env = "WEBLOX_STATUS_FILE";
+      }
+      if (!set_env(env, value)) {
+        fprintf(stderr, "could not apply %s\n", name);
         return WEBLOX_EXIT_USAGE;
       }
       continue;
@@ -590,6 +740,18 @@ int main(int argc, char** argv) {
 #ifdef WEBLOX_HAVE_SDL3
   weblox_fibers_init();
   int have_window = 0;
+  if (!opt.self_test && env_flag("WEBLOX_HEADLESS")) {
+    /* Headless: the window stays hidden (window_sdl.c), no audio, and unless a
+     * cap was given the engine runs at 10 frames a second; below-normal
+     * priority keeps several clients from starving the desktop. */
+    set_env("WEBLOX_NO_AUDIO", "1");
+    if (!getenv("WEBLOX_FPS_CAP")) set_env("WEBLOX_FPS_CAP", "10");
+#ifdef _WIN32
+    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+#endif
+    fprintf(stderr, "[host] headless: hidden window, no audio, fps cap %s\n",
+            getenv("WEBLOX_FPS_CAP"));
+  }
   if (!opt.self_test) {
     /* Ask for a WebGPU adapter before SDL creates its EGL/GLES context: some
      * WebGPU implementations (wgpu-native's GLES backend) fail with BadAccess
@@ -750,6 +912,39 @@ int main(int argc, char** argv) {
         health_print(p_start, t_loop);
         next_health = p_start + 10000000000LL;
       }
+      /* FPS caps (--fps-cap, --background-fps, headless).  0 = the engine's
+       * own pacing, exactly as before these options existed. */
+      static int fg_cap = -1, bg_cap = 0, headless_run = 0;
+      static long long next_status;
+      if (fg_cap < 0) {
+        fg_cap = env_int("WEBLOX_FPS_CAP", 0);
+        bg_cap = env_int("WEBLOX_BG_FPS", 0);
+        headless_run = env_flag("WEBLOX_HEADLESS");
+        if (fg_cap || bg_cap)
+          fprintf(stderr, "[host] fps cap %d, background %d\n", fg_cap, bg_cap);
+      }
+      const int cap =
+          (!headless_run && bg_cap > 0 && !weblox_window_active()) ? bg_cap
+                                                                    : fg_cap;
+#ifdef WEBLOX_HAVE_SDL3
+      weblox_deferred_set_turn_interval_ns(
+          cap > 0 ? 1000000000ull / (unsigned long long)cap : 0);
+#endif
+      if (!next_status) next_status = p_start + 2000000000LL;
+      if (p_start >= next_status) {
+        status_write_now(p_start, t_loop, cap, headless_run);
+        next_status = p_start + 2000000000LL;
+      }
+    }
+    if (webgpu_device_lost()) {
+      /* Nothing can be drawn again on this device; end so a launcher can
+       * restart the client instead of leaving a frozen window. */
+      fprintf(stderr, "[exit] GPU device lost; exiting with code %d\n",
+              WEBLOX_EXIT_GPU_LOST);
+      weblox_status_set_state("gpu-lost");
+      weblox_status_set_exit(WEBLOX_EXIT_GPU_LOST, "GPU device lost");
+      g_exit_code = WEBLOX_EXIT_GPU_LOST;
+      break;
     }
 #ifdef WEBLOX_HAVE_SDL3
     g_pump_inst = &inst;
@@ -777,6 +972,27 @@ int main(int argc, char** argv) {
     // engine number comparable between two builds.
     weblox_window_present();
     const long long p_present = now_ns();
+    {
+      /* [spike]: a loop turn over 150 ms, split into where the time went and
+       * how much of it Dawn spent compiling shaders/pipelines (the usual
+       * first-time-a-material-is-drawn hitch).  At most one line per second;
+       * the default [stall] trace is still behind WC_STALL_LOG. */
+      unsigned long long create_ns = 0;
+      unsigned shaders = 0, pipelines = 0;
+      webgpu_take_create_stats(&create_ns, &shaders, &pipelines);
+      static long long last_spike;
+      const long long turn = p_present - p_start;
+      if (turn > 150000000LL && first_frame_ns && p_present - last_spike > 1000000000LL) {
+        last_spike = p_present;
+        fprintf(stderr,
+                "[spike] %lld ms: pumps %lld, engine %lld, host %lld, present %lld"
+                " | gpu compile %llu ms (%u shaders, %u pipelines)\n",
+                turn / 1000000, (p_pump - p_start) / 1000000,
+                (p_engine - p_pump) / 1000000, (p_host - p_engine) / 1000000,
+                (p_present - p_host) / 1000000, create_ns / 1000000ull,
+                shaders, pipelines);
+      }
+    }
     if (stall_log && p_present - p_start > 250000000LL)
       fprintf(stderr,
               "[stall] turn=%d total_ms=%lld pump_ms=%lld engine_ms=%lld "
@@ -863,6 +1079,17 @@ int main(int argc, char** argv) {
       root = NULL;
     }
   }
+  if (!strcmp(weblox_status_state(), "left") || g_exit_code) {
+    /* reason already set (left the game, GPU lost) */
+  } else {
+    weblox_status_set_exit(0, "window closed");
+  }
+  weblox_status_set_state("exiting");
+  {
+    weblox_status_numbers last;
+    memset(&last, 0, sizeof last);
+    weblox_status_write(&last);
+  }
   printf("RUN_TURNS=%d\n", turns);
 #ifdef WEBLOX_USE_HTTP
   {
@@ -909,7 +1136,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "[exit] %d worker thread(s) live; exit without free\n",
             weblox_threads_live());
     fflush(stderr);
-    _Exit(0);
+    _Exit(g_exit_code);
   }
   fprintf(stderr, "[exit] freeing instance\n");
   wasm2c_WebClient_free(&inst);
@@ -918,5 +1145,5 @@ int main(int argc, char** argv) {
   fprintf(stderr, "[exit] done\n");
   // Worker threads and SDL's atexit handlers can keep the process alive after
   // the host is finished; bounded runs must always terminate.
-  _Exit(0);
+  _Exit(g_exit_code);
 }

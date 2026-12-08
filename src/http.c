@@ -1321,13 +1321,25 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
     char id1[37], id2[37];
     uuid4(id1);
     uuid4(id2);
-    char body[512];
+    /* --job-id (WC_JOB_ID): join that server.  It goes to the
+     * join-game-instance endpoint with `gameId`, the same request the site's
+     * "join this server" button sends; without it the request is unchanged. */
+    const char* want_job = getenv("WC_JOB_ID");
+    char job_field[96] = "";
+    if (want_job && *want_job) {
+      int clean = strlen(want_job) <= 64;
+      for (const char* c = want_job; clean && *c; ++c)
+        clean = (*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f') ||
+                (*c >= 'A' && *c <= 'F') || *c == '-';
+      if (clean) snprintf(job_field, sizeof job_field, "\"gameId\":\"%s\",", want_job);
+    }
+    char body[640];
     int body_len = snprintf(
         body, sizeof body,
-        "{\"placeId\":%lld,\"isTeleport\":false,"
+        "{\"placeId\":%lld,%s\"isTeleport\":false,"
         "\"gameJoinAttemptId\":\"%s\",\"browserTrackerId\":\"\","
         "\"playSessionId\":\"%s\",\"joinAttemptOrigin\":\"PlayButton\"}",
-        (long long)place, id1, id2);
+        (long long)place, job_field, id1, id2);
     if (body_len <= 0 || (size_t)body_len >= sizeof body) return -1;
 
     CURL* curl = http_direct_begin();
@@ -1390,7 +1402,8 @@ int weblox_http_prefetch_join(int64_t place, char** join_script,
      * this attempt and answers with a real job.  WC_JOIN_PATH selects which
      * one to post; the default stays the path the 1ef page used. */
     const char* join_path = getenv("WC_JOIN_PATH");
-    if (!join_path || !*join_path) join_path = "/v1/join-game";
+    if (!join_path || !*join_path)
+      join_path = job_field[0] ? "/v1/join-game-instance" : "/v1/join-game";
     char join_endpoint[160];
     snprintf(join_endpoint, sizeof join_endpoint,
              "https://gamejoin.roblox.com%s", join_path);

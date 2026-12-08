@@ -40,6 +40,13 @@ void* weblox_window_handle(void);
 // True after the user requested a quit.
 bool weblox_window_should_close(void);
 
+// Ask the main loop to end (the engine left the experience, the GPU was lost).
+void weblox_window_request_close(void);
+
+// True while the window is focused and not minimised/hidden.  Used for the
+// background FPS cap; always false for a headless (hidden) window.
+bool weblox_window_active(void);
+
 // Release GL, the window and SDL.
 void weblox_window_shutdown(void);
 

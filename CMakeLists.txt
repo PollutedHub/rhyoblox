@@ -428,7 +428,7 @@ set(WEBLOX_HOST_SOURCES
   "${STUBS}"
   "${YYJSON_SOURCE}"
   src/mem.c src/imports.c src/asm_const.c src/time_js.c src/ua.c
-  src/crash_report.c
+  src/crash_report.c src/status.c
   src/misc_imports.c src/text_input.c src/websocket.c src/web_audio.c
   src/embind.c src/host_info.c src/prepare.c src/vfs.c
   ${HTTP_SOURCES} ${FIBER_SOURCES}
@@ -457,6 +457,19 @@ target_compile_definitions(webloxhost PRIVATE
   "WEBLOX_ASSET_VERSION=\"${PIN_WASM_VERSION}\"")
 
 add_executable(rhyoblox src/main.c)
+# Windows: embed the app icon.  Only when an RC compiler is available, so a
+# toolchain without one still builds (just without the icon).
+if(WIN32)
+  include(CheckLanguage)
+  check_language(RC)
+  if(CMAKE_RC_COMPILER)
+    enable_language(RC)
+    target_sources(rhyoblox PRIVATE src/rhyoblox.rc)
+    message(STATUS "rhyoblox icon: ${CMAKE_RC_COMPILER}")
+  else()
+    message(STATUS "rhyoblox icon: no RC compiler, exe has no icon")
+  endif()
+endif()
 # weblox_build_info.h is generated into the build directory; it carries the
 # build commit, the client version and the engine pin for `rhyoblox --version`.
 target_include_directories(rhyoblox PRIVATE "${CMAKE_BINARY_DIR}")

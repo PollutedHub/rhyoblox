@@ -98,6 +98,24 @@ static uint64_t gpu_ticks_ms(void) {
 #endif
 }
 
+/* Set when the device is lost for any reason but our own shutdown. */
+static volatile int g_gpu_lost;
+int webgpu_device_lost(void) { return g_gpu_lost; }
+
+/* Time spent inside Dawn creating shader modules and pipelines since the last
+ * webgpu_take_create_stats(): shader compilation happens there, and it is the
+ * prime suspect for frame spikes the first time a material is drawn. */
+static unsigned long long g_create_ns;
+static unsigned g_create_shaders, g_create_pipelines;
+void webgpu_take_create_stats(unsigned long long* ns, unsigned* shaders,
+                              unsigned* pipelines) {
+  if (ns) *ns = g_create_ns;
+  if (shaders) *shaders = g_create_shaders;
+  if (pipelines) *pipelines = g_create_pipelines;
+  g_create_ns = 0;
+  g_create_shaders = g_create_pipelines = 0;
+}
+
 #if defined(WEBLOX_HAVE_DAWN)
 /* ------------------------------------------------------------------------- */
 /* Object table (the native equivalent of Internals.jsObjects)               */
@@ -869,6 +887,9 @@ static void on_gpu_lost(WGPUDevice const* device, WGPUDeviceLostReason reason,
   fprintf(stderr, "[gpu] device lost reason=%d: %.*s\n", (int)reason,
           (int)(message.data ? message.length : 0),
           message.data ? message.data : "");
+  /* Destroyed is our own shutdown; anything else leaves the client unable
+   * to draw again, so the main loop exits with WEBLOX_EXIT_GPU_LOST. */
+  if (reason != WGPUDeviceLostReason_Destroyed) g_gpu_lost = 1;
 }
 #endif
 
@@ -1386,6 +1407,8 @@ static u32 gpu_new_shader(WGPUDevice dev, u32 desc, u32 want) {
   WGPUShaderModule module = wgpuDeviceCreateShaderModule(dev, &d);
 #if defined(WEBLOX_HAVE_SDL3)
   const u64 shader_ns = SDL_GetTicksNS() - shader_start;
+  g_create_ns += shader_ns;
+  ++g_create_shaders;
   if (wc_stall_log() && shader_ns > 50000000ull)
     fprintf(stderr, "[slow] shader-module %.0f ms bytes=%zu\n",
             (double)shader_ns / 1000000.0, code_len);
@@ -1538,6 +1561,10 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
 #endif
     WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(dev, &d);
 #if defined(WEBLOX_HAVE_SDL3)
+    g_create_ns += SDL_GetTicksNS() - pipe_start;
+    ++g_create_pipelines;
+#endif
+#if defined(WEBLOX_HAVE_SDL3)
     const u64 pipe_ns = SDL_GetTicksNS() - pipe_start;
     if (wc_stall_log() && pipe_ns > 50000000ull)
       fprintf(stderr, "[slow] render-pipeline %.0f ms\n",
@@ -1564,6 +1591,10 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     const u64 cpipe_start = SDL_GetTicksNS();
 #endif
     WGPUComputePipeline cpipe = wgpuDeviceCreateComputePipeline(dev, &d);
+#if defined(WEBLOX_HAVE_SDL3)
+    g_create_ns += SDL_GetTicksNS() - cpipe_start;
+    ++g_create_pipelines;
+#endif
 #if defined(WEBLOX_HAVE_SDL3)
     const u64 cpipe_ns = SDL_GetTicksNS() - cpipe_start;
     if (wc_stall_log() && cpipe_ns > 50000000ull)

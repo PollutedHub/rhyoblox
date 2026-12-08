@@ -281,6 +281,17 @@ typedef struct {
   wt_chunk* chunk_tail;
   u64 chunk_bytes;
   int chunk_flushing;
+  /* Diagnostics for the [net] health line (2026-12-08): per incoming stream,
+   * bytes that arrived from QUIC, bytes handed to the engine's ring, and when
+   * the stream last made progress; plus ring-full refusals and how often the
+   * engine released a slot.  Read without a lock by the reporter: gauges. */
+  u64 in_rx[WT_STREAM_MAX];
+  u64 in_ring[WT_STREAM_MAX];
+  u64 in_progress_ns[WT_STREAM_MAX];
+  u64 in_waiting[WT_STREAM_MAX];   /* bytes held in the host chunk list */
+  u64 ring_full;
+  u64 consumed_calls;
+  u64 capsules;
 
   wt_socket sock;
   int sock_connected;
@@ -766,7 +777,10 @@ static u32 ring_try_put(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf,
   memcpy(&tail_bytes, tp, 4);
   u64 head = head_bytes, tail = tail_bytes;
   /* ring_nslots must be a power of two for the index mask below. */
-  if (head - tail >= c->ring_nslots) return 0;
+  if (head - tail >= c->ring_nslots) {
+    ++c->ring_full;
+    return 0;
+  }
   u32 n = len > c->ring_slot ? c->ring_slot : len;
   u32 idx = (u32)(head & (c->ring_nslots - 1));
   unsigned char* dst = guest_ptr(c->ring_data + (u64)idx * c->ring_slot, n);
@@ -781,6 +795,8 @@ static u32 ring_try_put(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf,
   wt_signal_owner(c, "rbx_wasm_rna_on_receive_ring_slot", args, 5);
   return n;
 }
+
+static int wt_in_slot(wt_conn* c, u32 guest);
 
 static void chunk_push(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf,
                        u32 len) {
@@ -802,6 +818,10 @@ static void chunk_push(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf,
   else c->chunk_head = ch;
   c->chunk_tail = ch;
   c->chunk_bytes += len;
+  if (kind == WT_RING_STREAM) {
+    int slot = wt_in_slot(c, sid);
+    if (slot >= 0) c->in_waiting[slot] += len;
+  }
 }
 
 /* Guest stream id -> in_* slot.  This only reads wt_conn and is used by the
@@ -836,6 +856,10 @@ static u32 stream_try_put(wt_conn* c, u32 sid, const unsigned char* buf,
     if (slot >= 0) c->in_outstanding[slot] = 0;
     return 0;
   }
+  if (slot >= 0) {
+    c->in_ring[slot] += w;
+    c->in_progress_ns[slot] = SDL_GetTicksNS();
+  }
   return w;
 }
 
@@ -862,6 +886,11 @@ static void chunk_flush(wt_conn* c) {
       }
       ch->off += w;
       progress = 1;
+      if (ch->kind == WT_RING_STREAM) {
+        int slot = wt_in_slot(c, ch->sid);
+        if (slot >= 0)
+          c->in_waiting[slot] = c->in_waiting[slot] > w ? c->in_waiting[slot] - w : 0;
+      }
       if (ch->off >= ch->len) {
         *link = ch->next;
         c->chunk_bytes -= ch->len;
@@ -1198,9 +1227,12 @@ static int wt_stream_route(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
     c->in_accepted[slot] = 0;
     c->in_fin[slot] = 0;
     c->in_len[slot] = 0;
+    c->in_rx[slot] = c->in_ring[slot] = c->in_waiting[slot] = 0;
+    c->in_progress_ns[slot] = 0;
   }
   if (c->in_state[slot] == 2) {
     u32 guest = wt_in_guest(c, slot);
+    c->in_rx[slot] += len;
     if (len) {
       wt_dump("quic", guest, data, (u32)len);
       wt_deliver(c, WT_RING_STREAM, guest, data, (u32)len);
@@ -1225,6 +1257,8 @@ static int wt_stream_route(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
     }
     if (type == 0x54) {
       c->in_state[slot] = 2;
+      c->in_rx[slot] += len > pos ? len - pos : 0;
+      c->in_progress_ns[slot] = SDL_GetTicksNS();
       wt_stream_accept(c, slot, 0);
       if (len > pos) {
         wt_dump("quic", wt_in_guest(c, slot), data + pos, (u32)(len - pos));
@@ -1389,6 +1423,29 @@ static int wt_h3_recv_data(nghttp3_conn* h3, int64_t stream_id,
                            void* conn_user_data, void* stream_user_data) {
   (void)h3; (void)stream_user_data;
   wt_conn* c = (wt_conn*)conn_user_data;
+  if (c && stream_id == c->connect_stream) {
+    /* The CONNECT stream carries capsules (RFC 9297): session close/drain and
+     * flow-control updates.  A browser consumes them inside its WebTransport
+     * implementation; the page never sees them as stream data.  Handing them
+     * to the ring made the engine log "stream data arrived without an active
+     * read callback: streamId=0" and drop them.  Name them in the log
+     * instead. */
+    size_t pos = 0;
+    u64 type = 0, clen = 0;
+    ++c->capsules;
+    if (wt_parse_varint(data, datalen, &pos, &type) &&
+        wt_parse_varint(data, datalen, &pos, &clen)) {
+      const char* what = type == 0x2843 ? "CLOSE_WEBTRANSPORT_SESSION"
+                         : type == 0x78ae ? "DRAIN_WEBTRANSPORT_SESSION"
+                         : type == 0x00   ? "DATAGRAM"
+                                          : "other";
+      fprintf(stderr, "[wt] capsule type=0x%llx (%s) len=%llu\n",
+              (unsigned long long)type, what, (unsigned long long)clen);
+    } else {
+      fprintf(stderr, "[wt] capsule bytes len=%zu (partial)\n", datalen);
+    }
+    return 0;
+  }
   fprintf(stderr, "[h3] data stream=%lld len=%zu\n", (long long)stream_id,
           datalen);
   wt_deliver(c, WT_RING_STREAM, (u32)(uint64_t)stream_id, data, (u32)datalen);
@@ -2394,6 +2451,7 @@ void w2c_env_rbx_wasm_rna_receive_ring_consumed_js(struct w2c_env* env, u32 id,
    */
   wt_conn* conn = conn_get(id);
   if (!conn) return;
+  ++conn->consumed_calls;
   { static int logged; if (logged++ < 8)
       fprintf(stderr, "[wt] ring_consumed id=%u kind=%u stream=%u\n", id, kind, stream); }
   if (kind == WT_RING_STREAM) {
@@ -2669,4 +2727,63 @@ u32 w2c_env_js_web_client_take_webtransport_probe_result(struct w2c_env* env,
   if (n > len) n = len;
   if (n) memcpy(guest_ptr(ptr, n), g_wt_probe_result, n);
   return 1;
+}
+
+/* [net] health line (2026-12-08).  Printed every 10 s next to [health]:
+ * datagram totals, and for each live connection the bytes that arrived on
+ * server streams versus the bytes handed to the engine, what is still
+ * buffered in the host, ring-full refusals and slot releases.  A stream with
+ * bytes waiting and no ring write for 3 s is named with its flags: that is
+ * the "server data stops reaching the game" case (actions and respawns hang
+ * while movement still works, because movement rides datagrams). */
+void weblox_wt_net_report(void) {
+  weblox_wt_dgram_stats d;
+  weblox_wt_get_dgram_stats(&d);
+  if (g_wt_lock) SDL_LockMutex(g_wt_lock);
+  int any = 0;
+  for (int ci = 0; ci < WT_CONN_MAX; ++ci) {
+    wt_conn* c = &g_conns[ci];
+    if (!c->used) continue;
+    any = 1;
+    u64 rx = 0, ring = 0;
+    int streams = 0;
+    for (int i = 0; i < WT_STREAM_MAX; ++i) {
+      if (!c->in_sids[i]) continue;
+      ++streams;
+      rx += c->in_rx[i];
+      ring += c->in_ring[i];
+    }
+    fprintf(stderr,
+            "[net] conn=%u dgram in=%llu out=%llu | streams=%d rx=%lluKB "
+            "to_game=%lluKB buffered=%lluKB ring_full=%llu slot_releases=%llu "
+            "dropped=%u capsules=%llu\n",
+            c->id, d.datagrams_in, d.datagrams_out, streams,
+            (unsigned long long)(rx / 1024), (unsigned long long)(ring / 1024),
+            (unsigned long long)(c->chunk_bytes / 1024),
+            (unsigned long long)c->ring_full,
+            (unsigned long long)c->consumed_calls, c->dropped,
+            (unsigned long long)c->capsules);
+    const u64 now = SDL_GetTicksNS();
+    for (int i = 0; i < WT_STREAM_MAX; ++i) {
+      if (!c->in_sids[i] || !c->in_guest[i]) continue;
+      const u64 waiting = c->in_waiting[i];
+      const u64 idle_ms = c->in_progress_ns[i]
+                              ? (now - c->in_progress_ns[i]) / 1000000ull
+                              : 0;
+      if (waiting && idle_ms > 3000)
+        fprintf(stderr,
+                "[net] WARNING stream %u (quic %lld) stuck for %llu ms: %llu B "
+                "waiting, paused=%d awaiting_release=%d accepted=%d fin=%d "
+                "rx=%llu to_game=%llu\n",
+                c->in_guest[i], (long long)c->in_sids[i],
+                (unsigned long long)idle_ms, (unsigned long long)waiting,
+                c->in_paused[i], c->in_outstanding[i], c->in_accepted[i],
+                c->in_fin[i], (unsigned long long)c->in_rx[i],
+                (unsigned long long)c->in_ring[i]);
+    }
+  }
+  if (g_wt_lock) SDL_UnlockMutex(g_wt_lock);
+  if (!any)
+    fprintf(stderr, "[net] no game connection | dgram in=%llu out=%llu\n",
+            d.datagrams_in, d.datagrams_out);
 }

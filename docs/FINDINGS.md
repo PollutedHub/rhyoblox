@@ -2,6 +2,57 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Intermittent "actions do nothing" in game: [net] diagnostics; launcher options; status file (2026-12-08)
+
+User report on `9773ef9` (place 72858262610964): sometimes, often after about
+a minute, remote actions stop working (equip pets, open eggs) and a reset
+plays the death sound but never respawns; other sessions work. Movement keeps
+working. Movement rides datagrams, while replication of server results and
+respawns rides reliable WebTransport streams, so the suspicion is a server
+stream whose data stops reaching the engine (the receive-ring
+`awaiting_release`/paused state machine, see the OPEN entry on stream 15).
+Not yet confirmed: the logs had no per-stream data. The same run ended with
+the known `FatalRuntimeError (RSL - panic: 4472ae0-Event,10)` on a worker
+after 249 s (exit `0xC0000409` via `abort()`), which predates today's changes
+(entries of 2026-12-05/06).
+
+Diagnostics added:
+
+- `[net]` every 10 s (after `[health]`): datagrams in/out, per connection the
+  stream bytes received from QUIC vs handed to the engine (`to_game`), bytes
+  buffered in the host, ring-full refusals, slot releases, drops, capsules.
+  `[net] WARNING stream N (quic Q) stuck for T ms: B waiting, paused=..
+  awaiting_release=.. accepted=.. fin=..` names a stalled stream and the
+  flag holding it. Per-stream counters are plain fields read as gauges; the
+  reporter does not walk the chunk list.
+- `[spike] N ms: pumps/engine/host/present | gpu compile X ms (S shaders,
+  P pipelines)` for any loop turn over 150 ms (at most 1/s).
+
+CONNECT-stream capsules: `wt_h3_recv_data` handed HTTP/3 DATA on the CONNECT
+stream (capsules, RFC 9297) to the receive ring as stream 0; the engine logged
+"stream data arrived without an active read callback: streamId=0 len=20" and
+dropped it (seen twice per session around 30 s). A browser consumes capsules
+inside WebTransport; they are now logged as `[wt] capsule type=0x.. (CLOSE /
+DRAIN / DATAGRAM / other)` and not delivered. The engine's behaviour is
+unchanged (it was dropping them).
+
+Launcher-facing options (each only sets the variable the host reads; defaults
+unchanged): `--job-id` (`WC_JOB_ID`, posts `/v1/join-game-instance` with
+`gameId`), `--window-size` (`WC_WINDOW_SIZE`), `--fps-cap` / `--background-fps`
+(turn interval in `deferred.c`; 0 keeps the page's 1 ms pacing),
+`--headless` (hidden window, no audio, below-normal priority, 10 fps unless
+capped), `--mute`, `--title`, `--status-file` (JSON every 2 s: pid, state
+starting/loading/in-game/left/join-failed/gpu-lost/exiting, fps, frame times,
+memory, GPU objects, HTTP, traps, exit code/reason; written to `.tmp` and
+renamed), `--exit-on-leave`. State comes from the aef asm hooks (9166367 loading
+status incl. FAILURE -> join-failed with message and error, 9166949 joined,
+9166183 loading screen removed, 9166117 left). The aef "exit request" hooks
+(9165958 ... 9167235, never seen fire in a log) end the client like closing
+the tab only with `--exit-on-leave` (opt-in; default unchanged). A lost GPU device (any reason but our
+own shutdown) ends the loop with exit code 7. Windows exe icon: the Rhyolite
+logo (`assets/rhyoblox.ico`, `src/rhyoblox.rc`, only when CMake finds an RC
+compiler).
+
 ### WebGPU objects were never released: device lost after ~4 min; per-call linear lookup (2026-12-08)
 
 Windows run on `cc73545`, 22:13:38-22:17:11 (~3.5 min), user report "when I
