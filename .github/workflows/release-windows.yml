@@ -43,6 +43,11 @@ jobs:
       - name: Verify Ninja is available
         run: ninja --version
 
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
       - name: Verify toolchain (clang-cl + LLD)
         run: |
           set -euo pipefail
@@ -53,6 +58,9 @@ jobs:
         run: |
           set -euo pipefail
           cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-cl \
+            -DCMAKE_CXX_COMPILER=clang-cl \
+            -DCMAKE_LINKER=lld-link \
             -DWEBLOX_ENGINE_MODE=prebuilt \
             -DWEBLOX_ENGINE_OPT=O3 \
             -DWEBLOX_DAWN_PREBUILT=ON \
