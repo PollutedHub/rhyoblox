@@ -330,6 +330,18 @@ static int g_sockets_ready;
  * safe. */
 static SDL_Mutex* g_wt_lock;
 
+/* The per-packet "[wt] read N B" trace fires for every QUIC datagram and
+ * floods the log once a game is streaming. Gate it behind WC_WT_STREAM_LOG
+ * (cached); the error path below always prints. */
+static int wt_read_log(void) {
+  static int cached = -1;
+  if (cached < 0) {
+    const char* e = getenv("WC_WT_STREAM_LOG");
+    cached = (e && *e && strcmp(e, "0") != 0);
+  }
+  return cached;
+}
+
 /* Callbacks for a connection owned by another thread.  The pump queues them
  * and rings that thread's mailbox; the owner's service loop calls the embind
  * function on its own instance. */
@@ -2562,12 +2574,13 @@ void wt_pump(void) {
       int rv = ngtcp2_conn_read_pkt(c->qc, &c->qpath, &pi, c->pkt,
                                     (size_t)nread,
                                     (ngtcp2_tstamp)wt_now_us());
-      fprintf(stderr,
-              "[wt] read %ld B rv=%d hs=%d closing=%d draining=%d\n",
-              (long)nread, rv,
-              ngtcp2_conn_get_handshake_completed(c->qc) != 0,
-              ngtcp2_conn_in_closing_period(c->qc) != 0,
-              ngtcp2_conn_in_draining_period(c->qc) != 0);
+      if (wt_read_log())
+        fprintf(stderr,
+                "[wt] read %ld B rv=%d hs=%d closing=%d draining=%d\n",
+                (long)nread, rv,
+                ngtcp2_conn_get_handshake_completed(c->qc) != 0,
+                ngtcp2_conn_in_closing_period(c->qc) != 0,
+                ngtcp2_conn_in_draining_period(c->qc) != 0);
       if (rv != 0 && rv != NGTCP2_ERR_DRAINING) {
         fprintf(stderr, "[wt] read pkt: %s\n", ngtcp2_strerror(rv));
         wt_signal_connect_error(c, rv);

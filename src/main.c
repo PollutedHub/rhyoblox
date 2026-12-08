@@ -389,6 +389,19 @@ int main(int argc, char** argv) {
   const long long t_start = now_ns();
   setvbuf(stdout, NULL, _IONBF, 0);
 
+  /* Diagnostics: when WEBLOX_LOG_FILE is set, send stderr (all the host trace)
+   * to that file, unbuffered, so a capture survives a pipe and a force-kill of
+   * a hung process. Without this the only way to capture a run is the console
+   * scrollback, which the high-frequency traces overrun within a minute. */
+  {
+    const char* logpath = getenv("WEBLOX_LOG_FILE");
+    if (logpath && *logpath) {
+      if (freopen(logpath, "w", stderr)) {
+        setvbuf(stderr, NULL, _IONBF, 0);
+      }
+    }
+  }
+
   cli_options opt;
   memset(&opt, 0, sizeof opt);
   {

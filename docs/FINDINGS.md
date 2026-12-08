@@ -2,6 +2,28 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Diagnostic logging: default traces overran the console; gated them and added WEBLOX_LOG_FILE (2026-12-08)
+
+Three traces fired on the hot path and made every capture unusable — within
+~57 s they overran the console scrollback, so the join handshake (where the
+stream-15 break happens) always scrolled off before a user could copy it, and a
+piped capture (`… | Tee-Object`) lost the tail on a force-kill because the exe's
+stdout block-buffers at 4 KB when it is a pipe:
+
+- `asm_const.c` `[asm] sync/async key=…` — every asm-const call (audio key
+  9185137 alone runs thousands/sec once joined). Now behind `WC_ASM_LOG`.
+- `embind.c` `[embind] call … -> ok` — every embind call. Success now behind
+  `WEBLOX_EMBIND_VERBOSE`; an unsupported-signature line still always prints.
+- `webtransport.c` `[wt] read N B …` — every QUIC datagram. Now behind
+  `WC_WT_STREAM_LOG`; the read-error line still always prints.
+
+`main.c` now honors `WEBLOX_LOG_FILE`: it `freopen`s stderr to that path and
+sets it unbuffered, so the host writes its own log — immune to console
+scrollback limits, pipe buffering and a force-kill of a hung process. With the
+three traces gated off by default, that file now spans a whole run and shows the
+join sequence. `scripts/diag.ps1` sets `WEBLOX_LOG_FILE` and launches through
+the self-updating launcher.
+
 ### OPEN: place 72858262610964 stalls on "Joining server" — stream 15 gets no active read callback (2026-12-08)
 
 Windows x64 O3 bundle, `version-aef21dbbee1e453e`, clean machine (`whysosadspc`).

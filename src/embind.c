@@ -440,7 +440,11 @@ int weblox_embind_call(w2c_WebClient* inst, const char* name, ...) {
   }
 
   for (int i = 0; i < nalloc; ++i) w2c_WebClient_free(inst, allocated[i]);
-  fprintf(stderr, "[embind] call %s(%d) -> %s\n", name, argc,
-          ok ? "ok" : "unsupported signature");
+  /* The per-call trace floods the log (thousands/sec once a game is joined),
+   * burying real events. Keep an unsupported-signature line always; gate the
+   * success line behind WEBLOX_EMBIND_VERBOSE. */
+  if (!ok || verbose())
+    fprintf(stderr, "[embind] call %s(%d) -> %s\n", name, argc,
+            ok ? "ok" : "unsupported signature");
   return ok;
 }

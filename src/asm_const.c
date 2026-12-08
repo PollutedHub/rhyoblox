@@ -535,14 +535,28 @@ void weblox_asm_const_run_pending(void) {
   }
 }
 
+/* The sync/async asm-const trace fires on every call (the ScriptProcessor
+ * audio handoff key 9185137 alone runs thousands of times a second once a game
+ * is joined), flooding the log and pushing the join handshake out of the
+ * console scrollback. Gate it behind WC_ASM_LOG; cache the lookup. */
+static int asm_log_enabled(void) {
+  static int cached = -1;
+  if (cached < 0) {
+    const char* e = getenv("WC_ASM_LOG");
+    cached = (e && *e && strcmp(e, "0") != 0);
+  }
+  return cached;
+}
+
 u32 w2c_env_emscripten_asm_const_int_sync_on_main_thread(struct w2c_env* env,
                                                          u32 key, u32 sig,
                                                          u32 buf) {
   WEBLOX_IMPORT_TRACE_CALL(
       "w2c_env_emscripten_asm_const_int_sync_on_main_thread", (u64)(uintptr_t)env, (u64)key, (u64)sig, (u64)buf);
   (void)env;
-  fprintf(stderr, "[asm] sync key=%u main=%d\n", key,
-          weblox_fiber_on_main_thread());
+  if (asm_log_enabled())
+    fprintf(stderr, "[asm] sync key=%u main=%d\n", key,
+            weblox_fiber_on_main_thread());
   if (weblox_fiber_on_main_thread())
     return w2c_env_emscripten_asm_const_int(env, key, sig, buf);
   main_const* c = (main_const*)calloc(1, sizeof *c);
@@ -574,8 +588,9 @@ void w2c_env_emscripten_asm_const_async_on_main_thread(struct w2c_env* env,
   WEBLOX_IMPORT_TRACE_CALL(
       "w2c_env_emscripten_asm_const_async_on_main_thread", (u64)(uintptr_t)env, (u64)key, (u64)sig, (u64)buf);
   (void)env;
-  fprintf(stderr, "[asm] async key=%u main=%d\n", key,
-          weblox_fiber_on_main_thread());
+  if (asm_log_enabled())
+    fprintf(stderr, "[asm] async key=%u main=%d\n", key,
+            weblox_fiber_on_main_thread());
   if (weblox_fiber_on_main_thread()) {
     (void)eval(key, sig, buf);
     return;
