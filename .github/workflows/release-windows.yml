@@ -147,6 +147,11 @@ jobs:
           # Copy the quick-start README into the bundle (source: README.txt in repo root)
           cp README.txt dist/rhyoblox-windows-x64/README.txt
 
+          # Self-updating launcher (checks the latest release, downloads only on
+          # change, then runs). Shipped in the bundle so the folder carries its
+          # own updater.
+          cp scripts/rhyoblox.ps1 scripts/rhyoblox.bat dist/rhyoblox-windows-x64/
+
           # zip (Windows-native, no extra tools needed)
           cd dist
           powershell -Command "Compress-Archive -Path rhyoblox-windows-x64 -DestinationPath rhyoblox-windows-x64.zip"
@@ -174,19 +179,27 @@ jobs:
           {
             echo "Auto-built from \`main\` @ \`${SHA12}\` -- always the most recent build."
             echo ""
-            echo "**Download**: \`rhyoblox-windows-x64.zip\` -- extract and run \`rhyoblox.exe\`"
+            echo "## Recommended: self-updating launcher (install once)"
             echo ""
-            echo "**Usage**:"
+            echo "Run this **once** in PowerShell. It installs a launcher that auto-updates"
+            echo "every time you run it, so you never re-download by hand again:"
+            echo "\`\`\`powershell"
+            echo "ni \"\$env:USERPROFILE\\rhyoblox\" -ItemType Directory -Force | Out-Null; iwr https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/scripts/rhyoblox.ps1 -OutFile \"\$env:USERPROFILE\\rhyoblox\\rhyoblox.ps1\"; iwr https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/scripts/rhyoblox.bat -OutFile \"\$env:USERPROFILE\\rhyoblox\\rhyoblox.bat\"; Write-Host 'Launcher installed to' \$env:USERPROFILE\\rhyoblox"
+            echo "\`\`\`"
+            echo ""
+            echo "Then put your \`.ROBLOSECURITY\` cookie (one line) into"
+            echo "\`%USERPROFILE%\\rhyoblox\\cookie.txt\` and double-click \`rhyoblox.bat\`"
+            echo "(or run \`rhyoblox.ps1\`). To join another place: \`rhyoblox.bat 189707\`."
+            echo ""
+            echo "## Or: plain manual download"
+            echo ""
+            echo "Grab \`rhyoblox-windows-x64.zip\`, extract, and run \`rhyoblox.exe\`:"
             echo "\`\`\`"
             echo "rhyoblox.exe --place-id 72858262610964 --roblosecurity YOUR_COOKIE"
             echo "\`\`\`"
+            echo "(The launcher above is bundled inside the zip too, as \`rhyoblox.bat\`.)"
             echo ""
             echo "Get your cookie from browser DevTools > Application > Cookies > .roblox.com > .ROBLOSECURITY"
-            echo ""
-            echo "**PowerShell one-liner install** (extracts to %USERPROFILE%\\rhyoblox):"
-            echo "\`\`\`powershell"
-            echo "iwr https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/rhyoblox-windows-x64.zip -OutFile \"\$env:TEMP\\rhyoblox.zip\"; Expand-Archive \"\$env:TEMP\\rhyoblox.zip\" -DestinationPath \"\$env:USERPROFILE\\rhyoblox\" -Force; Write-Host 'Installed to' \$env:USERPROFILE\\rhyoblox\\rhyoblox-windows-x64"
-            echo "\`\`\`"
           } > "$NOTES_FILE"
 
           # Delete existing latest tag/release if present, then recreate

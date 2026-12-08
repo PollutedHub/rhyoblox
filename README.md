@@ -28,6 +28,24 @@ to O0.  See [`docs/CI.md`](docs/CI.md#host-smokeyml). It also downloads the pinn
 verifies its SHA-256, and links it; `-DWEBLOX_DAWN_PREBUILT=OFF` is only for
 bisecting a build without WebGPU. A passing smoke test prints `SMOKE_OK`.
 
+### Windows: self-updating launcher
+
+`scripts/rhyoblox.ps1` (with `scripts/rhyoblox.bat` as a double-click wrapper) is
+a self-updating launcher for the Windows `latest` release. It checks the release
+asset's `updated_at` against a local marker, downloads and extracts the bundle
+only when it changed, then launches `rhyoblox.exe`. Install it once:
+
+```powershell
+ni "$env:USERPROFILE\rhyoblox" -ItemType Directory -Force | Out-Null
+iwr https://raw.githubusercontent.com/PollutedHub/rhyoblox/main/scripts/rhyoblox.ps1 -OutFile "$env:USERPROFILE\rhyoblox\rhyoblox.ps1"
+iwr https://raw.githubusercontent.com/PollutedHub/rhyoblox/main/scripts/rhyoblox.bat -OutFile "$env:USERPROFILE\rhyoblox\rhyoblox.bat"
+```
+
+Put the `.ROBLOSECURITY` value (one line) in `%USERPROFILE%\rhyoblox\cookie.txt`,
+then double-click `rhyoblox.bat`. `rhyoblox.bat 189707` joins another place;
+`rhyoblox.ps1 -NoUpdate` skips the update check. The launcher ships inside the
+Windows zip too.
+
 ### Run a downloaded bundle
 
 `build-host` publishes one archive per platform, `host-<platform>.tar.zst` (the
