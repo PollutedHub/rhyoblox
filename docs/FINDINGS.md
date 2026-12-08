@@ -2,6 +2,29 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### `CMAKE_LINKER=lld-link` drops the `-Wl,`-prefixed link flags and breaks the engine link (2026-12-08)
+
+Setting `-DCMAKE_LINKER=lld-link` alongside `clang-cl` makes CMake invoke the
+linker directly instead of through the clang driver. The link options at
+`CMakeLists.txt:538,541` are deliberately `-Wl,`-prefixed (driver syntax), so
+lld-link received them verbatim and skipped them:
+
+```
+lld-link: warning: ignoring unknown argument '-Wl,/STACK:8388608'
+lld-link: warning: ignoring unknown argument '-Wl,/WHOLEARCHIVE:…/webloxengine.lib'
+```
+
+With `/WHOLEARCHIVE` dropped, the engine archive is not force-included and the
+link fails on every engine symbol — `wasm_rt_init`, `wasm_rt_strerror`,
+`wasm2c_WebClient_instantiate`, `w2c_WebClient_*` — hitting lld's default
+error limit.
+
+**Fix**: pin the compiler only (`CMAKE_C_COMPILER`/`CMAKE_CXX_COMPILER=clang-cl`)
+and never `CMAKE_LINKER`. clang-cl already selects lld-link and is the only
+thing that understands the `-Wl,` prefix. The existing `-Wl,` form is correct
+and must not be rewritten to bare `/WHOLEARCHIVE:` — the comment at
+`CMakeLists.txt:539` records why.
+
 ### Engine assets live upstream only; the fork must not point `WEBLOX_RELEASE_BASE` at itself (2026-12-08)
 
 Measured 2026-12-08 with ranged `GET` on
