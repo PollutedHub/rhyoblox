@@ -2,6 +2,29 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Windows bundle must ship the OpenSSL runtime DLLs or it dies at load (2026-12-08)
+
+The host links against the slproweb OpenSSL **import** libraries
+(`<root>/lib/VC/x64/MD/libssl.lib`, `libcrypto.lib`), so `rhyoblox.exe`
+dynamically depends on `libssl-3-x64.dll` and `libcrypto-3-x64.dll` at runtime.
+Those DLLs live in OpenSSL's `bin`, not in `stage/bin`, so they were not
+packaged. On the CI runner they are on `PATH`, so `ctest`/`--self-test` passed;
+on a clean machine the loader fails before `main` with exit code
+`-1073741515` = `0xC0000135` (`STATUS_DLL_NOT_FOUND`) and a System Error dialog
+naming each missing DLL — no stdout/stderr, instant return to the prompt.
+Reported on `whysosadspc` (Windows) 2026-12-08 with the pinned
+`version-aef21dbbee1e453e` O3 bundle.
+
+**Fix**: `release-windows.yml` Package step now copies `libssl-3-x64.dll` and
+`libcrypto-3-x64.dll` from `$OPENSSL_ROOT_DIR/bin` (set by `verify-toolchain`)
+into the bundle and fails the build if either is absent.
+
+This gap also affects `build-host.yml`'s Windows runnable bundle, whose
+`--self-test` only runs on the runner (OpenSSL on `PATH`). A proper CI guard
+would run the packaged exe with a stripped `PATH` so a missing bundled DLL
+fails in CI rather than on a user. Alternatively, statically link OpenSSL
+(`MT` libs) so there is no runtime DLL dependency at all.
+
 ### Windows host must build with the `clang` GNU driver (`CC=clang`), never `clang-cl` (2026-12-08)
 
 The host forces the engine archive in with `-Wl,/WHOLEARCHIVE:` and sets the

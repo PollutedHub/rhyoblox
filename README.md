@@ -193,6 +193,9 @@ here if it needs to be visible from the README).
 - Per-client-version engine assets live only in upstream `kingdudely/Weblox`
   releases; this fork releases the host binary only. `WEBLOX_ASSET_REPO`
   defaults to upstream and must not be repointed at the fork (2026-12-08).
+- Windows bundle must ship `libssl-3-x64.dll` and `libcrypto-3-x64.dll` (the
+  exe links the slproweb OpenSSL import libs); without them a clean machine
+  dies at load with `0xC0000135` before `main`, no output (2026-12-08).
 - Windows host builds with the `clang` GNU driver (`CC=clang` via the
   `verify-toolchain` action), never `clang-cl`: only the GNU driver forwards
   `-Wl,/WHOLEARCHIVE:` to the linker, and that flag is what force-loads the

@@ -118,6 +118,28 @@ jobs:
              "$CRT_DIR/vcruntime140_1.dll" \
              dist/rhyoblox-windows-x64/
 
+          # OpenSSL runtime. We link against the slproweb OpenSSL import libs
+          # (lib/VC/x64/MD), so the exe needs libssl-3-x64.dll and
+          # libcrypto-3-x64.dll at runtime. They live in OpenSSL's bin and are
+          # NOT in stage/bin, so without this a clean machine dies at load with
+          # STATUS_DLL_NOT_FOUND (0xC0000135) before main runs.
+          ssl_root="${OPENSSL_ROOT_DIR:-}"
+          if [ -z "$ssl_root" ]; then
+            for d in "/c/Program Files/OpenSSL-Win64" "/c/Program Files/OpenSSL"; do
+              [ -d "$d" ] && { ssl_root="$d"; break; }
+            done
+          fi
+          ssl_root_u=$(cygpath -u "$ssl_root" 2>/dev/null || echo "$ssl_root")
+          found_ssl=false
+          for dll in libssl-3-x64.dll libcrypto-3-x64.dll; do
+            src=$(find "$ssl_root_u" -name "$dll" -type f 2>/dev/null | head -1)
+            [ -n "$src" ] || { echo "OpenSSL runtime DLL not found: $dll (OPENSSL_ROOT_DIR=$ssl_root)" >&2; exit 1; }
+            cp "$src" dist/rhyoblox-windows-x64/
+            echo "bundled $(basename "$src")"
+            found_ssl=true
+          done
+          [ "$found_ssl" = true ] || { echo "no OpenSSL runtime DLLs bundled" >&2; exit 1; }
+
           # Asset index
           cp stage/share/rhyoblox/data/meta.json dist/rhyoblox-windows-x64/data/meta.json
           cp stage/share/rhyoblox/meta.json       dist/rhyoblox-windows-x64/meta.json
