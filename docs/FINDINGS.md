@@ -1,6 +1,40 @@
 ## Findings
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
+
+### Error Code 256 root cause: missing WebTransport in published bundle; fixed by live-settings auto-fetch (2026-12-08)
+
+The prebuilt Windows O3 bundle published before 2026-12-07 shipped without
+WebTransport (ngtcp2/nghttp3/OpenSSL not linked). When the engine uses the
+minimal settings stub (`WEBLOX_SETTINGS_MIN`), no QUIC/WebTransport FFlags are
+set, the engine logs `[wt] QUIC backend not implemented` and
+`loading FAILURE … no available transport CreatePlayer`, and the Roblox server
+kicks with Error Code 256 on every join. The engine pin (`aef21dbb`, 0.749) is
+correct and unchanged — this is NOT a version mismatch.
+
+**Fix**: `prepare.c`:`settings_json()` now auto-fetches the full live blob
+from `clientsettingscdn.roblox.com/v2/settings/application/WebClientApp`
+(~1.45 MB, 2026-12-07) when `WC_SETTINGS` is unset. The live blob carries all
+transport FFlags (WebTransport, QUIC, datagram), giving the engine its full
+connection surface. `WC_SETTINGS_NO_FETCH=1` disables the fetch and falls back
+to the minimal stub. The workflow fix (`WEBLOX_REQUIRE_WEBTRANSPORT=ON`) ensures
+the transport backend is linked so the fetched flags actually take effect.
+
+The WebClientApp version endpoint (`clientsettings.roblox.com/v2/client-version/WebClientApp`)
+returns `{"version":"0.749.0.7491426","clientVersionUpload":"version-aef21dbbee1e453e"}` —
+the pinned engine is current as of 2026-12-08. `version-70bb79661b974de9` / 0.750 is the
+WindowsPlayer (desktop app) version, unrelated to WebClientApp.
+
+### Fork renamed weblox → rhyoblox, published to PollutedHub/rhyoblox (2026-12-08)
+
+All user-visible strings, binary names, artifact names, pkg-config name, install
+paths, and GitHub release URL updated to `rhyoblox`/`PollutedHub/rhyoblox`.
+Internal CMake target names (`webloxhost`, `weblox_ngtcp2`, etc.) and engine
+archive filenames (`libwebloxengine.a`, `webloxhost.lib`) are unchanged — they
+are determined by the upstream engine build and the host library ABI.
+Build workflow produces `rhyoblox-<platform>.tar.zst` runnable bundles.
+
+
 findings recorded before 2026-12-03 name `version-1ef59424f70d4932` where they
 used it. Newest entries are first: any entry that says the window or frame is
 still black predates the 2026-12-05 visible-frame entry and was true for the

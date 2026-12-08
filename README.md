@@ -1,4 +1,4 @@
-# Weblox — C host
+# rhyoblox — C host
 
 A clean, portable C11 host for the wasm2c-generated Roblox WebClient engine.
 No browser, no C++, no Rust, no generated-source edits.
@@ -31,15 +31,15 @@ bisecting a build without WebGPU. A passing smoke test prints `SMOKE_OK`.
 ### Run a downloaded bundle
 
 `build-host` publishes one archive per platform, `host-<platform>.tar.zst` (the
-SDK) and `weblox-<platform>.tar.zst` (the runnable client). Both are `.tar.zst`
+SDK) and `rhyoblox-<platform>.tar.zst` (the runnable client). Both are `.tar.zst`
 and both are attached to the engine tag the host was built against; there is no
 host version and no host tag. Each extracts to a single directory holding the
 executable, its shared libraries and `data/meta.json`. Run the executable; the
 working directory does not matter.
 
 ```sh
-tar --zstd -xf weblox-linux-x64.tar.zst
-./weblox-linux-x64/weblox --place-id 1818
+tar --zstd -xf rhyoblox-linux-x64.tar.zst
+./rhyoblox-linux-x64/rhyoblox --place-id 1818
 ```
 
 The option names are the ones `~/Boblox` and `~/Rum` use:
@@ -59,25 +59,25 @@ configures it, and a flag is only a spelling for the variable it sets
 (`--place-id` → `WC_PLACE`, `--roblosecurity` → `WC_COOKIE`). Exit codes: 0
 success, 2 bad option, 3 startup failed.
 
-`weblox --version` prints the commit the binary was built from, because the
+`rhyoblox --version` prints the commit the binary was built from, because the
 host has no version of its own:
 
 ```
-weblox (linux-x64)
+rhyoblox (linux-x64)
   commit  4e461be4aa9f (dirty)
   client  0.749.0.7491426
   engine  version-aef21dbbee1e453e-RobloxWebClient static O3
   wc.h    5f58ea91…
 ```
 
-On Windows extract the tarball and run `weblox.exe`; on macOS extract and run
-`weblox-macos-arm64/weblox`. The macOS bundle is ad-hoc signed, **not
+On Windows extract the tarball and run `rhyoblox.exe`; on macOS extract and run
+`rhyoblox-macos-arm64/rhyoblox`. The macOS bundle is ad-hoc signed, **not
 notarized** (notarization needs a paid Apple Developer account and a Developer
 ID certificate), so Gatekeeper blocks a double-click on a downloaded copy.
 Clear the download attribute once:
 
 ```sh
-xattr -dr com.apple.quarantine weblox-macos-arm64
+xattr -dr com.apple.quarantine rhyoblox-macos-arm64
 ```
 
 Right-click → Open also works. WebGPU is built in: `data/meta.json`
@@ -89,11 +89,11 @@ Offline: drop the bundle and header into `.cache/engine/` and point
 `WEBLOX_ASSET_DIR` at it — nothing is fetched twice.
 
 `cmake --install` writes the host package: `libwebloxhost.a`, the headers,
-`weblox.pc` and `meta.json`. Configure with the prefix it will be installed to,
-because `weblox.pc` bakes `CMAKE_INSTALL_PREFIX`. The engine is a separate
+`rhyoblox.pc` and `meta.json`. Configure with the prefix it will be installed to,
+because `rhyoblox.pc` bakes `CMAKE_INSTALL_PREFIX`. The engine is a separate
 package extracted into the same prefix; see
 [`docs/RELEASE.md`](docs/RELEASE.md). The package installs the pinned Dawn library next to
-`libwebloxhost.a` and adds `-lwebgpu_dawn` to `weblox.pc`, so a consumer gets
+`libwebloxhost.a` and adds `-lwebgpu_dawn` to `rhyoblox.pc`, so a consumer gets
 the real WebGPU backend; the runnable bundle keeps the same shared library
 next to the executable. See [`docs/DAWN.md`](docs/DAWN.md).
 
@@ -149,7 +149,7 @@ exist. Whole-archive linking is required — see `docs/ENGINE.md`.
 | `LICENSE`, `NOTICE` | MIT for the host sources; third-party and Roblox-engine carve-outs |
 | `.clang-format`, `.editorconfig`, `.gitattributes` | formatting and line-ending defaults |
 | `.github/workflows/` | `build-engine.yml`, `build-host.yml`, `generate-c.yml`, `host-smoke.yml` |
-| `cmake/meta.json.in`, `cmake/weblox.pc.in`, `cmake/build_info.h.in` | the packaged host's engine pairing, full link line and build stamp |
+| `cmake/meta.json.in`, `cmake/rhyoblox.pc.in`, `cmake/build_info.h.in` | the packaged host's engine pairing, full link line and build stamp |
 | `.github/actions/verify-toolchain/` | the tool/repo check both host workflows share |
 | `.github/actions/engine-release/` | the Release resolver both engine workflows share |
 

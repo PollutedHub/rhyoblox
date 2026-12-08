@@ -3,9 +3,9 @@ name: build-host
 # Packages the host in two shapes, both `.tar.zst`:
 #
 #   host-<platform>.tar.zst    SDK: include/, lib/libwebloxhost.a, lib/pkgconfig,
-#                              Dawn's import/runtime library, share/weblox/...,
+#                              Dawn's import/runtime library, share/rhyoblox/...,
 #                              meta.json
-#   weblox-<platform>.tar.zst  runnable: one top-level directory with the
+#   rhyoblox-<platform>.tar.zst  runnable: one top-level directory with the
 #                              executable, its shared libraries, data/meta.json
 #                              and meta.json
 #
@@ -18,7 +18,7 @@ name: build-host
 # archive, so a replacement is deliberate and allowed; the engine archives are
 # what must stay immutable (deps/pins.env).
 #
-# The engine is a separate package.  `weblox.pc` names
+# The engine is a separate package.  `rhyoblox.pc` names
 # `<prefix>/lib/libwebloxengine.a`, so the engine tarball is extracted into the
 # same prefix as the host tarball.
 
@@ -186,10 +186,10 @@ jobs:
           cmp -s data/meta.json "$RUNNER_TEMP/meta.json" \
             || { echo "data/meta.json is stale: regenerate it from data/WebClient.fsindex.txt" >&2; exit 1; }
 
-      # Configure with the prefix it will be installed to: weblox.pc bakes
+      # Configure with the prefix it will be installed to: rhyoblox.pc bakes
       # CMAKE_INSTALL_PREFIX, so installing elsewhere would print a wrong path.
       #
-      # Dawn is ON: the package carries its library and weblox.pc names it, and
+      # Dawn is ON: the package carries its library and rhyoblox.pc names it, and
       # the runnable binary gets the real WebGPU backend.  The pinned SDL3/curl
       # sources are built in (not taken from the runner), and SDL3 is built with
       # video enabled rather than as the console-only smoke build.
@@ -264,18 +264,18 @@ jobs:
           fi
 
           # Host package: exactly the archive, headers, pkg-config, the Dawn
-          # link library and metadata.  The prefix also holds `bin/weblox` (its
+          # link library and metadata.  The prefix also holds `bin/rhyoblox` (its
           # own package), so named paths keep it a library package.
           host="dist/host-$PLATFORM"
           mkdir -p "$host/lib/pkgconfig" "$host/share"
           cp -r stage/include "$host/"
           # Windows names it webloxhost.lib, so no `lib` prefix to match on.
           cp stage/lib/*webloxhost.* "$host/lib/"
-          cp stage/lib/pkgconfig/weblox.pc "$host/lib/pkgconfig/"
-          cp -r stage/share/weblox "$host/share/"
-          cp stage/share/weblox/meta.json "$host/meta.json"
+          cp stage/lib/pkgconfig/rhyoblox.pc "$host/lib/pkgconfig/"
+          cp -r stage/share/rhyoblox "$host/share/"
+          cp stage/share/rhyoblox/meta.json "$host/meta.json"
           # A Dawn-enabled archive has unresolved wgpu* references and
-          # weblox.pc names -lwebgpu_dawn, so the library travels with the SDK.
+          # rhyoblox.pc names -lwebgpu_dawn, so the library travels with the SDK.
           cp stage/lib/libwebgpu_dawn.* "$host/lib/" 2>/dev/null || true
           cp stage/lib/webgpu_dawn.lib "$host/lib/" 2>/dev/null || true
           # On Windows the Dawn runtime DLLs install to bin/, not lib/.  The
@@ -291,9 +291,9 @@ jobs:
 
           # Runnable bundle: one directory, executable at its root, data/ beside
           # it.  Extract and run; no install step and no environment variables.
-          app="dist/weblox-$PLATFORM"
+          app="dist/rhyoblox-$PLATFORM"
           mkdir -p "$app/data"
-          cp stage/bin/weblox* "$app/"
+          cp stage/bin/rhyoblox* "$app/"
           cp stage/bin/*.dll "$app/" 2>/dev/null || true
           cp stage/lib/*.so* "$app/" 2>/dev/null || true
           cp stage/lib/*.dylib "$app/" 2>/dev/null || true
@@ -302,14 +302,14 @@ jobs:
             cp "$crt_dir"/msvcp140.dll "$crt_dir"/msvcp140_atomic_wait.dll \
                "$crt_dir"/vcruntime140.dll "$crt_dir"/vcruntime140_1.dll "$app/"
           fi
-          cp stage/share/weblox/data/meta.json "$app/data/meta.json"
-          cp stage/share/weblox/meta.json "$app/meta.json"
+          cp stage/share/rhyoblox/data/meta.json "$app/data/meta.json"
+          cp stage/share/rhyoblox/meta.json "$app/meta.json"
 
           # Linux: ship the non-system shared libraries the binary needs
           # (OpenSSL and Dawn today; curl/SDL3 are static).  X11, Wayland, GL
           # and audio stay system libraries on purpose.
           if [ "$RUNNER_OS" = "Linux" ]; then
-            ldd "$app/weblox" | awk '/=> \// {print $3}' | while read -r lib; do
+            ldd "$app/rhyoblox" | awk '/=> \// {print $3}' | while read -r lib; do
               base=$(basename "$lib")
               dest="$app/$base"
               # ldd prints an absolute path; $app may be relative, so compare
@@ -330,12 +330,12 @@ jobs:
           # edited Mach-O is re-signed ad hoc and verified before packaging;
           # without this, macOS refuses to launch the binary.
           if [ "$RUNNER_OS" = "macOS" ]; then
-            otool -L "$app/weblox" | tail -n +2 | awk '{print $1}' \
+            otool -L "$app/rhyoblox" | tail -n +2 | awk '{print $1}' \
               | while read -r dep; do
                   base=$(basename "$dep")
                   [ -f "$app/$base" ] || continue
                   install_name_tool -change "$dep" "@loader_path/$base" \
-                    "$app/weblox" 2>/dev/null || true
+                    "$app/rhyoblox" 2>/dev/null || true
                 done
             for lib in "$app"/*.dylib; do
               [ -e "$lib" ] || continue
@@ -343,12 +343,12 @@ jobs:
               codesign --force --sign - "$lib"
               codesign --verify "$lib"
             done
-            codesign --force --sign - "$app/weblox"
-            codesign --verify "$app/weblox"
+            codesign --force --sign - "$app/rhyoblox"
+            codesign --verify "$app/rhyoblox"
           fi
 
-          tar -C dist -cf - "weblox-$PLATFORM" \
-            | zstd -T0 -19 -q > "dist/weblox-$PLATFORM.tar.zst"
+          tar -C dist -cf - "rhyoblox-$PLATFORM" \
+            | zstd -T0 -19 -q > "dist/rhyoblox-$PLATFORM.tar.zst"
           echo "runnable bundle:"; find "$app" -maxdepth 2 -type f | sort
           ls -l dist/*.tar.zst
 
@@ -365,17 +365,17 @@ jobs:
           # forward slashes for paths to resolve.
           RUNNER_TEMP_FWD="${RUNNER_TEMP//\\//}"
           mkdir -p "$RUNNER_TEMP_FWD/bundle"
-          zstd -dc "dist/weblox-${{ matrix.platform }}.tar.zst" \
+          zstd -dc "dist/rhyoblox-${{ matrix.platform }}.tar.zst" \
             | tar -xf - -C "$RUNNER_TEMP_FWD/bundle"
-          app="$RUNNER_TEMP_FWD/bundle/weblox-${{ matrix.platform }}"
-          exe="$app/weblox"
+          app="$RUNNER_TEMP_FWD/bundle/rhyoblox-${{ matrix.platform }}"
+          exe="$app/rhyoblox"
           [ -e "$exe" ] || exe="$exe.exe"
           # Run from / so the cwd cannot supply data/meta.json.
           ( cd / && "$exe" --self-test ) | tee "$RUNNER_TEMP_FWD/bundle/selftest.log"
           grep -q '^SMOKE_OK ' "$RUNNER_TEMP_FWD/bundle/selftest.log"
           grep -q '^SELFTEST meta=' "$RUNNER_TEMP_FWD/bundle/selftest.log"
           # It must be the bundle's own copy, not the build tree's fallback.
-          grep -q "weblox-${{ matrix.platform }}" "$RUNNER_TEMP_FWD/bundle/selftest.log"
+          grep -q "rhyoblox-${{ matrix.platform }}" "$RUNNER_TEMP_FWD/bundle/selftest.log"
           "$exe" --version | tee "$RUNNER_TEMP_FWD/bundle/version.log"
           grep -q '^  commit  ' "$RUNNER_TEMP_FWD/bundle/version.log"
           ! grep -q 'commit  unknown' "$RUNNER_TEMP_FWD/bundle/version.log" \
@@ -383,7 +383,7 @@ jobs:
 
       # The package has to be usable from the installed tree, not only from the
       # source tree.  This compiles a consumer against the installed headers and
-      # checks that weblox.pc force-loads both archives, engine first.
+      # checks that rhyoblox.pc force-loads both archives, engine first.
       - name: Check the installed package
         if: steps.check-pin.outputs.skip != 'true'
         run: |-
@@ -391,7 +391,7 @@ jobs:
           # The engine is a separate package installed into the same prefix.
           cp build/engine/include/WC.h stage/include/
           cat > "$RUNNER_TEMP/consumer.c" <<'EOF'
-          #include <weblox/prepare.h>
+          #include <rhyoblox/prepare.h>
 
           int main(void) { return sizeof(w2c_WebClient) > 0 ? 0 : 1; }
           EOF
@@ -399,29 +399,29 @@ jobs:
           # `pkg-config` on windows-latest is Strawberry Perl's shim and aborts
           # before printing anything (Can't locate Pod/Usage.pm), so the file is
           # read as text there and the two include paths are spelled out.
-          if pkg-config --modversion weblox >/dev/null 2>&1; then
-            echo "version: $(pkg-config --modversion weblox)"
-            libs=$(pkg-config --libs weblox)
-            cflags=$(pkg-config --cflags weblox)
+          if pkg-config --modversion rhyoblox >/dev/null 2>&1; then
+            echo "version: $(pkg-config --modversion rhyoblox)"
+            libs=$(pkg-config --libs rhyoblox)
+            cflags=$(pkg-config --cflags rhyoblox)
           else
-            echo "pkg-config unusable here; reading weblox.pc as text"
-            libs=$(cat stage/lib/pkgconfig/weblox.pc)
-            cflags="-I$PWD/stage/include/weblox -I$PWD/stage/include"
+            echo "pkg-config unusable here; reading rhyoblox.pc as text"
+            libs=$(cat stage/lib/pkgconfig/rhyoblox.pc)
+            cflags="-I$PWD/stage/include/rhyoblox -I$PWD/stage/include"
           fi
           echo "libs: $libs"
           # Windows names the archives webloxengine.lib / webloxhost.lib, so the
           # match is on the stem, not on the Unix `lib` prefix.
           case "$libs" in
             *webloxengine*webloxhost*) ;;
-            *) echo "weblox.pc does not name both archives, engine first" >&2; exit 1 ;;
+            *) echo "rhyoblox.pc does not name both archives, engine first" >&2; exit 1 ;;
           esac
           case "$libs" in
             *webgpu_dawn*) ;;
-            *) echo "weblox.pc does not name the Dawn backend" >&2; exit 1 ;;
+            *) echo "rhyoblox.pc does not name the Dawn backend" >&2; exit 1 ;;
           esac
           cc=$(command -v clang || command -v cc)
           "$cc" -fsyntax-only -w $cflags "$RUNNER_TEMP/consumer.c"
-          echo "installed headers compile and weblox.pc force-loads both archives"
+          echo "installed headers compile and rhyoblox.pc force-loads both archives"
 
       - name: Upload packages
         if: steps.check-pin.outputs.skip != 'true'

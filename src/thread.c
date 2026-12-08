@@ -244,7 +244,7 @@ u32 w2c_env_0x5F_pthread_create_js(struct w2c_env* env, u32 pthread_ptr,
   w->start = start;
   w->arg = arg;
   w->ready = SDL_CreateSemaphore(0);
-  SDL_Thread* thread = SDL_CreateThread(worker_main, "weblox-worker", w);
+  SDL_Thread* thread = SDL_CreateThread(worker_main, "rhyoblox-worker", w);
   if (!thread) {
     if (w->ready) SDL_DestroySemaphore(w->ready);
     free(w);

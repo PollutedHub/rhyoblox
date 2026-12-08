@@ -282,7 +282,7 @@ void weblox_crash_log(const char* fmt, ...) {
   fflush(stderr);
 
   const char* path = getenv("WC_CRASH_LOG");
-  if (!path || !*path) path = "weblox-crash.log";
+  if (!path || !*path) path = "rhyoblox-crash.log";
   FILE* f = fopen(path, "a");
   if (!f) return;
   time_t now = time(NULL);

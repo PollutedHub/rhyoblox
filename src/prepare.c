@@ -51,11 +51,57 @@ static const char* default_settings(void) {
   return (e && *e) ? WEBLOX_SETTINGS_MIN_RAK : WEBLOX_SETTINGS_MIN;
 }
 
+#ifdef WEBLOX_USE_HTTP
+/* Fetch the full live WebClientApp settings blob from the CDN.
+ * Returns a malloc'd NUL-terminated JSON string on success, NULL on failure.
+ * The live blob contains all transport flags including WebTransport enablement,
+ * FFlags for QUIC/WebTransport, and the full feature set the engine expects.
+ * Without this blob the engine falls back to stub settings that lack WebTransport
+ * flags, causing Error 256 (server kick) because the connection transport fails.
+ *
+ * URL measured 2026-12-07: returns 1,450,961 B of JSON.
+ * WC_SETTINGS_NO_FETCH=1 disables auto-fetch (use minimal stub instead). */
+static char* fetch_live_settings(void) {
+  /* Respect opt-out */
+  const char* no_fetch = getenv("WC_SETTINGS_NO_FETCH");
+  if (no_fetch && *no_fetch && strcmp(no_fetch, "0") != 0) {
+    fprintf(stderr, "[prep] WC_SETTINGS_NO_FETCH: using minimal settings stub\n");
+    return NULL;
+  }
+  static const char url[] =
+    "https://clientsettingscdn.roblox.com/v2/settings/application/WebClientApp";
+  /* Live blob is ~1.45 MB; allow up to 8 MB for future growth */
+  enum { SETTINGS_MAX = 8 * 1024 * 1024 };
+  char* buf = NULL;
+  size_t len = 0;
+  fprintf(stderr, "[prep] fetching live settings from %s\n", url);
+  if (weblox_http_get(url, SETTINGS_MAX, &buf, &len) != 0) {
+    fprintf(stderr, "[prep] live settings fetch failed; using minimal stub\n");
+    return NULL;
+  }
+  fprintf(stderr, "[prep] live settings fetched: %zu B\n", len);
+  return buf;
+}
+#endif /* WEBLOX_USE_HTTP */
+
 // WC_SETTINGS may hold the JSON itself or the path to a settings file.
+// When unset, attempts to auto-fetch the full live settings blob (kick fix).
 static const char* settings_json(char** owned) {
   *owned = NULL;
   const char* value = getenv("WC_SETTINGS");
-  if (!value || !*value) return default_settings();
+  if (!value || !*value) {
+#ifdef WEBLOX_USE_HTTP
+    /* Auto-fetch the live settings blob so the engine gets all transport flags.
+     * Without the full blob the QUIC/WebTransport entries are absent and the
+     * server kicks with Error Code 256 on every join. */
+    char* live = fetch_live_settings();
+    if (live) {
+      *owned = live;
+      return live;
+    }
+#endif
+    return default_settings();
+  }
   const char* p = value;
   while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
   if (*p == '{') return value;

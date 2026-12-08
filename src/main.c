@@ -112,7 +112,7 @@ typedef struct {
 } cli_options;
 
 static void print_usage(const char* program) {
-  const char* p = (program && *program) ? program : "weblox";
+  const char* p = (program && *program) ? program : "rhyoblox";
   printf(
       "Usage: %s [options]\n"
       "\n"
@@ -135,7 +135,7 @@ static void print_usage(const char* program) {
 }
 
 static void print_version(void) {
-  printf("weblox (%s)\n", WEBLOX_PLATFORM);
+  printf("rhyoblox (%s)\n", WEBLOX_PLATFORM);
   printf("  commit  %s%s\n", WEBLOX_BUILD_COMMIT,
          WEBLOX_BUILD_DIRTY ? " (dirty)" : "");
   printf("  client  %s\n", WEBLOX_CLIENT_VERSION);

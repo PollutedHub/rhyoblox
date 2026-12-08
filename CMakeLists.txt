@@ -1,9 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
 # The host has no version of its own.  It is rebuilt whenever the engine pin
 # moves, so the commit it was built from is its identity (WEBLOX_BUILD_COMMIT
-# below).  `weblox.pc` still needs a Version: field for packagers, and that is
+# below).  `rhyoblox.pc` still needs a Version: field for packagers, and that is
 # the numeric client version from deps/pins.env.
-project(weblox LANGUAGES C)
+project(rhyoblox LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -25,7 +25,7 @@ if(NOT PIN_CLIENT_VERSION)
   message(FATAL_ERROR "deps/pins.env has no CLIENT_VERSION")
 endif()
 set(WEBLOX_RELEASE_BASE
-  "https://github.com/kingdudely/Weblox/releases/download/${PIN_WASM_VERSION}")
+  "https://github.com/PollutedHub/rhyoblox/releases/download/${PIN_WASM_VERSION}")
 
 set(WEBLOX_ENGINE_MODE "prebuilt" CACHE STRING "prebuilt shared library or generated C source")
 set_property(CACHE WEBLOX_ENGINE_MODE PROPERTY STRINGS prebuilt source)
@@ -449,11 +449,11 @@ target_compile_definitions(webloxhost PRIVATE
   "WEBLOX_SOURCE_DIR=\"${CMAKE_CURRENT_LIST_DIR}\""
   "WEBLOX_ASSET_VERSION=\"${PIN_WASM_VERSION}\"")
 
-add_executable(weblox src/main.c)
+add_executable(rhyoblox src/main.c)
 # weblox_build_info.h is generated into the build directory; it carries the
-# build commit, the client version and the engine pin for `weblox --version`.
-target_include_directories(weblox PRIVATE "${CMAKE_BINARY_DIR}")
-target_link_libraries(weblox PRIVATE wc_stubs Threads::Threads)
+# build commit, the client version and the engine pin for `rhyoblox --version`.
+target_include_directories(rhyoblox PRIVATE "${CMAKE_BINARY_DIR}")
+target_link_libraries(rhyoblox PRIVATE wc_stubs Threads::Threads)
 if(SDL3_FOUND)
   target_compile_definitions(webloxhost PUBLIC WEBLOX_HAVE_SDL3=1)
   target_link_libraries(webloxhost PRIVATE ${WEBLOX_SDL3_LIB})
@@ -476,9 +476,9 @@ if(WEBLOX_HAVE_DAWN)
   if(WIN32 AND WEBLOX_DAWN_RUNTIME_DLLS)
     foreach(_dawn_dll IN LISTS WEBLOX_DAWN_RUNTIME_DLLS)
       get_filename_component(_dawn_dll_name "${_dawn_dll}" NAME)
-      add_custom_command(TARGET weblox POST_BUILD
+      add_custom_command(TARGET rhyoblox POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-          "${_dawn_dll}" "$<TARGET_FILE_DIR:weblox>/${_dawn_dll_name}")
+          "${_dawn_dll}" "$<TARGET_FILE_DIR:rhyoblox>/${_dawn_dll_name}")
     endforeach()
   endif()
 endif()
@@ -518,7 +518,7 @@ endif()
 
 if(WEBLOX_ENGINE_MODE STREQUAL "source")
   target_compile_definitions(webloxhost PUBLIC WEBLOX_SOURCE_MODE=1)
-  target_link_libraries(weblox PRIVATE wc_generated wc_runtime)
+  target_link_libraries(rhyoblox PRIVATE wc_generated wc_runtime)
 elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
   # The archive carries the WABT runtime, so wc_runtime is deliberately not
   # linked here: the archive's rt-*.o would collide with it.
@@ -529,12 +529,12 @@ elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
   # link would quietly drop those members and crash at the first indirect call.
   set(ENGINE_LIB "${ENGINE_SRC}/${ENGINE_ARCHIVE}")
   if(WIN32)
-    target_link_options(weblox PRIVATE "-Wl,/STACK:8388608")
+    target_link_options(rhyoblox PRIVATE "-Wl,/STACK:8388608")
     # Must go through -Wl,: as a bare /WHOLEARCHIVE: the clang driver treats
     # the whole string as an input file and fails to open it.
-    target_link_options(weblox PRIVATE "-Wl,/WHOLEARCHIVE:${ENGINE_LIB}")
+    target_link_options(rhyoblox PRIVATE "-Wl,/WHOLEARCHIVE:${ENGINE_LIB}")
   elseif(APPLE)
-    target_link_libraries(weblox PRIVATE -Wl,-force_load,"${ENGINE_LIB}")
+    target_link_libraries(rhyoblox PRIVATE -Wl,-force_load,"${ENGINE_LIB}")
     # The 1ef archive puts ~370 MB of arm64 code in one __TEXT, past the
     # +/-128 MB reach of b/bl, so the link needs thunks.  Apple's ld-prime
     # refuses instead ("fixup error (kind=arm64_b26)", host-smoke 46439081510).
@@ -551,20 +551,20 @@ elseif(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
     # fixed slop with a multipass island/thunk planner.
     find_program(WEBLOX_LD64_LLD NAMES ld64.lld)
     if(WEBLOX_LD64_LLD)
-      target_link_options(weblox PRIVATE
+      target_link_options(rhyoblox PRIVATE
         "-fuse-ld=${WEBLOX_LD64_LLD}" "-Wl,--slop_scale=4000000")
     else()
       message(WARNING
         "ld64.lld not found; falling back to -ld_classic. If the link fails "
         "with 'fixup error (kind=arm64_b26)', install lld.")
-      target_link_options(weblox PRIVATE "-Wl,-ld_classic")
+      target_link_options(rhyoblox PRIVATE "-Wl,-ld_classic")
     endif()
   else()
-    target_link_libraries(weblox PRIVATE
+    target_link_libraries(rhyoblox PRIVATE
       "-Wl,--whole-archive" "${ENGINE_LIB}" "-Wl,--no-whole-archive")
   endif()
 elseif(WIN32)
-  target_link_options(weblox PRIVATE "-Wl,/STACK:8388608")
+  target_link_options(rhyoblox PRIVATE "-Wl,/STACK:8388608")
   # Only a shared Windows engine needs name-based constant lookup (WC.h does not
   # declare __declspec(dllimport)); static and source builds link them directly.
   target_compile_definitions(webloxhost PUBLIC WEBLOX_ENGINE_DLL=1)
@@ -572,10 +572,10 @@ elseif(WIN32)
   set_target_properties(weblox_engine_lib PROPERTIES
     IMPORTED_LOCATION "${ENGINE_SRC}/${ENGINE_SHARED}"
     IMPORTED_IMPLIB "${ENGINE_SRC}/${ENGINE_IMPLIB}")
-  target_link_libraries(weblox PRIVATE weblox_engine_lib wc_runtime)
-  add_custom_command(TARGET weblox POST_BUILD
+  target_link_libraries(rhyoblox PRIVATE weblox_engine_lib wc_runtime)
+  add_custom_command(TARGET rhyoblox POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-      "${ENGINE_SRC}/${ENGINE_SHARED}" "$<TARGET_FILE_DIR:weblox>/${ENGINE_SHARED}")
+      "${ENGINE_SRC}/${ENGINE_SHARED}" "$<TARGET_FILE_DIR:rhyoblox>/${ENGINE_SHARED}")
 elseif(APPLE)
   # Apple's linker does not accept -l:filename.  The published dylib also has
   # an absolute install name, so rewrite a local copy to @rpath.
@@ -588,14 +588,14 @@ elseif(APPLE)
   if(NOT rc EQUAL 0)
     message(FATAL_ERROR "install_name_tool failed")
   endif()
-  target_link_libraries(weblox PRIVATE "${ENGINE_RUNTIME}")
-  set_target_properties(weblox PROPERTIES BUILD_RPATH "@loader_path")
+  target_link_libraries(rhyoblox PRIVATE "${ENGINE_RUNTIME}")
+  set_target_properties(rhyoblox PROPERTIES BUILD_RPATH "@loader_path")
 else()
   # No SONAME in the published .so: link by bare name so DT_NEEDED is a plain
   # filename resolved through the rpath, not a cwd-relative path.
-  target_link_directories(weblox PRIVATE "${ENGINE_SRC}")
-  target_link_libraries(weblox PRIVATE "-l:${ENGINE_SHARED}")
-  set_target_properties(weblox PROPERTIES BUILD_RPATH "$ORIGIN/engine")
+  target_link_directories(rhyoblox PRIVATE "${ENGINE_SRC}")
+  target_link_libraries(rhyoblox PRIVATE "-l:${ENGINE_SHARED}")
+  set_target_properties(rhyoblox PROPERTIES BUILD_RPATH "$ORIGIN/engine")
 endif()
 
 # The host archive is scanned last, after the engine archive has been
@@ -606,13 +606,13 @@ endif()
 # `wc_stubs` above is still needed for this executable: the stubs copied into
 # the archive are a consumer's copy, and an archive member is only pulled when
 # something already refers to it.
-target_link_libraries(weblox PRIVATE webloxhost)
+target_link_libraries(rhyoblox PRIVATE webloxhost)
 
 # libm has to follow the engine archive, not precede it: the generated C uses
 # floorf/pow and the link is --as-needed, so a libm seen earlier is dropped
 # before the object that needs it is scanned.
 if(NOT WIN32)
-  target_link_libraries(weblox PRIVATE m)
+  target_link_libraries(rhyoblox PRIVATE m)
 endif()
 
 # The installed binary carries Dawn as a shared library.  Look for it next to
@@ -620,10 +620,10 @@ endif()
 # prefix).  Windows searches the executable's directory first, so it needs no
 # rpath entry.
 if(APPLE)
-  set_target_properties(weblox PROPERTIES
+  set_target_properties(rhyoblox PROPERTIES
     INSTALL_RPATH "@loader_path;@loader_path/../lib")
 elseif(UNIX)
-  set_target_properties(weblox PROPERTIES
+  set_target_properties(rhyoblox PROPERTIES
     INSTALL_RPATH "$ORIGIN;$ORIGIN/../lib")
 endif()
 
@@ -631,7 +631,7 @@ endif()
 # Install: the host package described in docs/RELEASE.md.
 #
 # `webloxhost` is the linkable archive; the engine is a separate package that
-# installs `WC.h` and its archive into the same prefix.  `weblox.pc` carries
+# installs `WC.h` and its archive into the same prefix.  `rhyoblox.pc` carries
 # the whole link line because both archives are static and reference each
 # other, and because the engine must be force-loaded rather than pulled on
 # demand (docs/ENGINE.md, macOS linking).
@@ -724,7 +724,7 @@ else()
     "-Wl,--whole-archive \${libdir}/libwebloxhost.a -Wl,--no-whole-archive")
   string(APPEND WEBLOX_PC_SYSTEM_LIBS " -lpthread -lm -ldl")
 endif()
-configure_file(cmake/weblox.pc.in "${CMAKE_BINARY_DIR}/weblox.pc" @ONLY)
+configure_file(cmake/rhyoblox.pc.in "${CMAKE_BINARY_DIR}/rhyoblox.pc" @ONLY)
 
 set(WEBLOX_PUBLIC_HEADERS
   src/abort_debug.h src/asm_const.h src/atomics.h src/deferred.h
@@ -733,11 +733,11 @@ set(WEBLOX_PUBLIC_HEADERS
   src/webgpu.h src/webtransport.h src/websocket.h src/window.h)
 
 install(TARGETS webloxhost ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-install(TARGETS weblox RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(TARGETS rhyoblox RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 
 # The Dawn backend is not vendored into the static archives.  Install the
 # library (and the Windows DLLs) so both the host package and the runnable
-# bundle are complete; weblox.pc names -lwebgpu_dawn above.
+# bundle are complete; rhyoblox.pc names -lwebgpu_dawn above.
 if(WEBLOX_HAVE_DAWN)
   if(WIN32)
     if(WEBLOX_DAWN_RUNTIME_DLLS)
@@ -754,27 +754,27 @@ if(WEBLOX_HAVE_DAWN)
   endif()
 endif()
 install(FILES ${WEBLOX_PUBLIC_HEADERS}
-  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/weblox")
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/rhyoblox")
 # WC.h includes these two by name, so they install next to it, not next to the
 # host headers.  wasm-rt-impl.h is included by deferred.h and fibers.h.
 install(FILES "${WABT_DIR}/wasm-rt.h" "${WABT_DIR}/wasm-rt-exceptions.h"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 install(FILES "${WABT_DIR}/wasm-rt-impl.h"
-  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/weblox")
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/rhyoblox")
 install(FILES "${CMAKE_BINARY_DIR}/meta.json"
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/weblox")
-install(FILES "${CMAKE_BINARY_DIR}/weblox.pc"
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/rhyoblox")
+install(FILES "${CMAKE_BINARY_DIR}/rhyoblox.pc"
   DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
 # The asset list the host registers at boot.  The binary looks for
 # `data/meta.json` relative to its working directory, so an installed host is
 # also given one here for `WC_META`.
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/meta.json"
-  DESTINATION "${CMAKE_INSTALL_DATADIR}/weblox/data")
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/rhyoblox/data")
 
 enable_testing()
 # --self-test instantiates the engine and checks the asset list, without a
-# display or a GPU; a bare `weblox` now runs the client until Ctrl+C.
-add_test(NAME smoke COMMAND weblox --self-test)
+# display or a GPU; a bare `rhyoblox` now runs the client until Ctrl+C.
+add_test(NAME smoke COMMAND rhyoblox --self-test)
 
 # First unit test: the bounds rules every guest access goes through.  It links
 # the host archive because guest_ptr() reads g_mem through mem.c.
