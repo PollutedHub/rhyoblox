@@ -193,12 +193,10 @@ here if it needs to be visible from the README).
 - Per-client-version engine assets live only in upstream `kingdudely/Weblox`
   releases; this fork releases the host binary only. `WEBLOX_ASSET_REPO`
   defaults to upstream and must not be repointed at the fork (2026-12-08).
-- Never set `CMAKE_LINKER` with clang-cl: it bypasses the driver, silently
-  drops the `-Wl,/WHOLEARCHIVE:` engine flag, and the link fails on every
-  `w2c_WebClient_*` symbol (2026-12-08).
-- Windows CI resolved `cc` to MinGW GCC ahead of clang-cl, which broke the
-  ngtcp2 TLS backend; `release-windows` now sets up the MSVC env and pins
-  `clang-cl`/`lld-link` explicitly (2026-12-08).
+- Windows host builds with the `clang` GNU driver (`CC=clang` via the
+  `verify-toolchain` action), never `clang-cl`: only the GNU driver forwards
+  `-Wl,/WHOLEARCHIVE:` to the linker, and that flag is what force-loads the
+  engine archive (2026-12-08).
 - GitHub Actions parses heredoc bodies inside `run:` blocks as YAML, so
   column-0 content silently fails the whole workflow before any job starts
   (empty `jobs` array, 404 logs) (2026-12-08).

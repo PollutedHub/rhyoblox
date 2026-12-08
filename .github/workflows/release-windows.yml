@@ -40,26 +40,21 @@ jobs:
           [ -n "$val" ] || { echo "No Windows O3 engine pin in deps/pins.env" >&2; exit 1; }
           echo "Engine pin: $val"
 
-      - name: Verify Ninja is available
-        run: ninja --version
-
-      - name: Set up MSVC environment
-        uses: ilammy/msvc-dev-cmd@v1
+      # Same proven toolchain setup build-host.yml uses: installs zstd and the
+      # full OpenSSL dev package, sets OPENSSL_ROOT_DIR, and — critically —
+      # exports CC=clang. The host links the engine with -Wl,/WHOLEARCHIVE:,
+      # which only the clang GNU driver forwards to the linker; clang-cl makes
+      # CMake invoke lld-link directly and the flag is silently dropped.
+      - uses: ./.github/actions/verify-toolchain
         with:
-          arch: x64
+          install-lld: 'false'
 
-      - name: Verify toolchain (clang-cl + LLD)
-        run: |
-          set -euo pipefail
-          clang-cl --version
-          lld-link --version 2>/dev/null || link --version || true
-
+      # No explicit compiler flags: CC=clang from verify-toolchain drives the
+      # build, exactly as in build-host.yml's Configure step.
       - name: Configure
         run: |
           set -euo pipefail
           cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang-cl \
-            -DCMAKE_CXX_COMPILER=clang-cl \
             -DWEBLOX_ENGINE_MODE=prebuilt \
             -DWEBLOX_ENGINE_OPT=O3 \
             -DWEBLOX_DAWN_PREBUILT=ON \

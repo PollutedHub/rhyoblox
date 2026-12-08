@@ -2,28 +2,37 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
-### `CMAKE_LINKER=lld-link` drops the `-Wl,`-prefixed link flags and breaks the engine link (2026-12-08)
+### Windows host must build with the `clang` GNU driver (`CC=clang`), never `clang-cl` (2026-12-08)
 
-Setting `-DCMAKE_LINKER=lld-link` alongside `clang-cl` makes CMake invoke the
-linker directly instead of through the clang driver. The link options at
-`CMakeLists.txt:538,541` are deliberately `-Wl,`-prefixed (driver syntax), so
-lld-link received them verbatim and skipped them:
+The host forces the engine archive in with `-Wl,/WHOLEARCHIVE:` and sets the
+stack with `-Wl,/STACK:` at `CMakeLists.txt:538,541`. Only a GNU-style driver
+(`clang`) splits the `-Wl,` prefix and forwards the MSVC flag to the linker.
+Under `clang-cl`, CMake treats the toolchain as MSVC and drives the link step
+by calling `lld-link` directly via `cmake -E vs_link_exe`, so the `-Wl,` flags
+reach lld-link verbatim and are dropped:
 
 ```
 lld-link: warning: ignoring unknown argument '-Wl,/STACK:8388608'
 lld-link: warning: ignoring unknown argument '-Wl,/WHOLEARCHIVE:…/webloxengine.lib'
 ```
 
-With `/WHOLEARCHIVE` dropped, the engine archive is not force-included and the
-link fails on every engine symbol — `wasm_rt_init`, `wasm_rt_strerror`,
-`wasm2c_WebClient_instantiate`, `w2c_WebClient_*` — hitting lld's default
-error limit.
+With `/WHOLEARCHIVE` gone the engine archive is not force-included and the link
+fails on every engine symbol — `wasm_rt_init`, `wasm_rt_strerror`,
+`wasm2c_WebClient_instantiate`, `w2c_WebClient_*` — hitting lld's error limit.
+This is the same whether `CMAKE_LINKER=lld-link` is set or not; the trigger is
+the `clang-cl` frontend, not the linker override.
 
-**Fix**: pin the compiler only (`CMAKE_C_COMPILER`/`CMAKE_CXX_COMPILER=clang-cl`)
-and never `CMAKE_LINKER`. clang-cl already selects lld-link and is the only
-thing that understands the `-Wl,` prefix. The existing `-Wl,` form is correct
-and must not be rewritten to bare `/WHOLEARCHIVE:` — the comment at
-`CMakeLists.txt:539` records why.
+**Fix**: use the `verify-toolchain` composite action (as `build-host.yml`
+does), which exports `CC=clang`, and pass no compiler flags to CMake. The
+proven Windows path is the `clang` GNU driver targeting the MSVC ABI, not
+`clang-cl`. Do not set `CMAKE_C_COMPILER=clang-cl`, do not set `CMAKE_LINKER`,
+and do not rewrite the `-Wl,/WHOLEARCHIVE:` flag to a bare `/WHOLEARCHIVE:` —
+the comment at `CMakeLists.txt:539` records why the prefix is required.
+
+The `ilammy/msvc-dev-cmd` MSVC dev shell is unnecessary and counterproductive
+here: it biases CMake toward the MSVC toolchain. `verify-toolchain` alone is
+enough — it also installs the full OpenSSL dev package and sets
+`OPENSSL_ROOT_DIR` so ngtcp2's QUIC crypto backend links.
 
 ### Engine assets live upstream only; the fork must not point `WEBLOX_RELEASE_BASE` at itself (2026-12-08)
 
