@@ -98,9 +98,15 @@ endfunction()
 # Configure and build a pinned dependency out-of-tree.  Keeping the nested
 # configure in its own binary directory means a missing toolchain or a failing
 # subproject cannot poison the host build; we simply do not define the
-# WEBLOX_HAVE_* macro when this returns an empty archive.
+# WEBLOX_HAVE_* macro when this returns an empty archive.  An optional sixth
+# argument names the one target to build (default: all).
 function(weblox_build_static_lib name source extra_args archive_names out_var)
   set(_result "")
+  set(_target_args "")
+  if(ARGN)
+    list(GET ARGN 0 _only_target)
+    set(_target_args --target "${_only_target}")
+  endif()
   if(source)
     set(_build "${WEBLOX_ASSET_DIR}/${name}-build")
     execute_process(
@@ -114,6 +120,7 @@ function(weblox_build_static_lib name source extra_args archive_names out_var)
     else()
       execute_process(
         COMMAND "${CMAKE_COMMAND}" --build "${_build}" --config Release --parallel 4
+          ${_target_args}
         RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
       if(NOT _rc EQUAL 0)
         message(STATUS "${name} build failed (rc=${_rc}); staying on no-op path")
@@ -171,6 +178,35 @@ else()
     set(CURL_USE_SECTRANSP ON CACHE BOOL "" FORCE)
     set(CURL_USE_OPENSSL OFF CACHE BOOL "" FORCE)
   endif()
+  # zlib: required.  A curl without it fails every gzip-encoded response with
+  # error 61, which is how contentdelivery.roblox.com serves asset bodies
+  # (deps/pins.env, ZLIB_SHA256).  Built out-of-tree as a static archive and
+  # handed to curl's find_package(ZLIB) through the cache, so curl cannot pick
+  # up a shared zlib (a missing zlib1.dll would kill the exe at load).
+  weblox_source_dir(zlib
+    "https://github.com/madler/zlib/releases/download/v${PIN_ZLIB_VERSION}/zlib-${PIN_ZLIB_VERSION}.tar.gz"
+    "${PIN_ZLIB_SHA256}" zlib_source)
+  weblox_build_static_lib(zlib "${zlib_source}"
+    "-DZLIB_BUILD_EXAMPLES=OFF;-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
+    "zlibstatic.lib;libz.a;libzlibstatic.a"
+    WEBLOX_ZLIB_ARCHIVE
+    zlibstatic)  # static only: the DLL target needs an RC compiler on Windows
+  if(NOT WEBLOX_ZLIB_ARCHIVE)
+    message(FATAL_ERROR "zlib ${PIN_ZLIB_VERSION} did not build; curl would "
+      "fail every gzip response (curl error 61)")
+  endif()
+  # zlib.h is in the source tree, zconf.h is generated in the build tree;
+  # FindZLIB wants both in one directory.
+  set(_zlib_inc "${WEBLOX_ASSET_DIR}/zlib-include")
+  file(MAKE_DIRECTORY "${_zlib_inc}")
+  file(COPY "${zlib_source}/zlib.h" "${WEBLOX_ASSET_DIR}/zlib-build/zconf.h"
+       DESTINATION "${_zlib_inc}")
+  set(ZLIB_INCLUDE_DIR "${_zlib_inc}" CACHE PATH "pinned zlib headers" FORCE)
+  set(ZLIB_LIBRARY "${WEBLOX_ZLIB_ARCHIVE}" CACHE FILEPATH "pinned static zlib" FORCE)
+  set(ZLIB_LIBRARY_RELEASE "${WEBLOX_ZLIB_ARCHIVE}" CACHE FILEPATH "pinned static zlib" FORCE)
+  set(CURL_ZLIB ON CACHE STRING "" FORCE)
+  message(STATUS "zlib for curl: ${WEBLOX_ZLIB_ARCHIVE}")
+
   weblox_source_dir(curl
     "https://github.com/curl/curl/archive/refs/tags/curl-${PIN_CURL_VERSION}.tar.gz"
     "${PIN_CURL_SHA256}" curl_source)

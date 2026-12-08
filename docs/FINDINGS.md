@@ -2,6 +2,34 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Windows curl was built without zlib: every gzip CDN response failed with curl error 61 (2026-12-08)
+
+Windows x64 bundle built from `d3aae0f` (first build with the curl-error
+logging below), user run of 2026-12-08 21:30-21:35, ~285 s in game. No
+`[crash]`, no `[trap]`; the engine kept ticking (`Tick 65040 took 13 ms`) and
+resizing until the user closed the window. What the user saw as a freeze was
+missing content: of 2,588 `emscripten_fetch` completions, **2,099 failed with
+`curl error 61: Unrecognized or bad HTTP Content or Transfer-Encoding`, all on
+`contentdelivery.roblox.com`** (plus 4 timeouts). The engine reports each as
+`HttpError: Unknown` and drops the mesh, image or sound.
+
+Cause: the `release-windows` configure prints `Could NOT find ZLIB`, so the
+pinned curl 8.14.1 had no gzip decoder, while the CDN sends asset bodies with
+`Content-Encoding: gzip`. Linux uses the system libcurl, which has zlib, so the
+smoke legs never showed it. The earlier "102 of 421 failed" run was the same
+bug, before the error text was logged.
+
+**Fix**: `cmake/Dependencies.cmake` builds pinned zlib 1.3.1 (`ZLIB_SHA256` in
+`deps/pins.env`) as a static archive (`zlibstatic` target only: the DLL target
+needs an RC compiler) whenever it builds the pinned curl, passes it to curl's
+`find_package(ZLIB)` through `ZLIB_INCLUDE_DIR`/`ZLIB_LIBRARY`, sets
+`CURL_ZLIB=ON`, and fails the configure if zlib does not build.
+`weblox_build_static_lib` takes an optional target name for this. At startup
+the host now prints `[http] libcurl <ver> ssl=... gzip=yes|NO brotli=.. zstd=..`
+and a warning when gzip is missing. Checked locally on Linux: the static
+`libz.a` is found by FindZLIB (version 1.3.1) and links without `libz.so`.
+Not yet confirmed on a Windows build at time of writing.
+
 ### Random crash on load / in game: native crash with no output; four host bugs fixed, reporter added (2026-12-08)
 
 Windows x64 O3 bundle, `version-aef21dbbee1e453e`, place 72858262610964, user

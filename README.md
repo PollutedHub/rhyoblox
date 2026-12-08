@@ -208,6 +208,9 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- The Windows curl had no zlib, so every gzip response from
+  contentdelivery.roblox.com failed with curl error 61 and assets went missing;
+  the pinned curl now links a pinned static zlib (2026-12-08).
 - Random crashes with no output were native (host) crashes. Added a crash
   reporter (`crash-*.txt`/`.dmp`), fixed a websocket reconnect use-after-free,
   a curl message use-after-free, retry for dropped CDN fetches, and lazy-commit

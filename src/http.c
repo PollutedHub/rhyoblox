@@ -144,7 +144,22 @@ static int http_thread_log(void) {
  * the transfer on the engine's thread.  `WC_HTTP_FRESH=1` asks each easy
  * handle to discard its connection, so an A/B from one binary is still
  * possible. */
-static void curl_global_once(void) { curl_global_init(CURL_GLOBAL_ALL); }
+static void curl_global_once(void) {
+  curl_global_init(CURL_GLOBAL_ALL);
+  /* A curl without zlib fails every gzip-encoded response with error 61; the
+   * CDN sends assets that way, so say it loudly at startup (2026-12-08). */
+  const curl_version_info_data* v = curl_version_info(CURLVERSION_NOW);
+  if (v) {
+    const int gzip = (v->features & CURL_VERSION_LIBZ) != 0;
+    fprintf(stderr, "[http] libcurl %s ssl=%s gzip=%s brotli=%s zstd=%s\n",
+            v->version ? v->version : "?", v->ssl_version ? v->ssl_version : "none",
+            gzip ? "yes" : "NO", (v->features & CURL_VERSION_BROTLI) ? "yes" : "no",
+            (v->features & CURL_VERSION_ZSTD) ? "yes" : "no");
+    if (!gzip)
+      fprintf(stderr, "[http] WARNING: this curl cannot decode gzip; CDN "
+                      "assets will fail with curl error 61\n");
+  }
+}
 
 #if defined(_WIN32)
 static INIT_ONCE g_curl_once = INIT_ONCE_STATIC_INIT;
