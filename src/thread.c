@@ -4,6 +4,7 @@
 // browser.  The only guest fields read are the pthread struct's stack top,
 // stack size and "started" flag; all wasm work still goes through generated
 // exports and imports.
+#include "weblox_thread.h"
 #include "deferred.h"
 #include "abort_debug.h"
 #include "fibers.h"
@@ -292,7 +293,7 @@ u32 w2c_env_0x5F_pthread_create_js(struct w2c_env* env, u32 pthread_ptr,
   /* The OS thread name shows up in crash reports and debuggers. */
   char tname[48];
   snprintf(tname, sizeof tname, "rbx-%s-%d", w->role, w->number);
-  SDL_Thread* thread = SDL_CreateThread(worker_main, tname, w);
+  SDL_Thread* thread = weblox_create_thread(worker_main, tname, w);
   if (!thread) {
     if (w->ready) SDL_DestroySemaphore(w->ready);
     free(w);

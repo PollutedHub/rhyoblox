@@ -896,13 +896,6 @@ int main(int argc, char** argv) {
   if (!getenv("SSL_CERT_DIR")) set_env("SSL_CERT_DIR", "/system/etc/security/cacerts");
   fprintf(stderr, "[host] android build\n");
 #endif
-#if defined(WEBLOX_MOBILE) && defined(WEBLOX_HAVE_SDL3)
-  /* Phones give a new thread 512 KiB (iOS) or 1 MiB (Android) of stack;
-   * desktops give 8 MiB, which is what the engine's threads were measured
-   * with.  The iPhone's worker threads died at start-up ("unreachable",
-   * 2026-12-09).  Every SDL_CreateThread gets 16 MiB. */
-  SDL_SetHint(SDL_HINT_THREAD_STACK_SIZE, "16777216");
-#endif
 #if defined(WEBLOX_MOBILE)
   /* An app process starts in "/", which it cannot write; the cache and asset
    * paths (WC_ROOT ".", data/...) are relative, so move to the app's folder.

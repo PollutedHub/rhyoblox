@@ -27,6 +27,7 @@
 #include "host.h"
 #include "guest.h"
 #include "deferred.h"
+#include "weblox_thread.h"
 #include "embind.h"
 #include "fibers.h"
 #include "webtransport.h"
@@ -2788,7 +2789,7 @@ static void wt_net_start(void) {
     fprintf(stderr, "[wt] network thread disabled (WEBLOX_WT_MAIN_THREAD)\n");
     return;
   }
-  g_wt_net = SDL_CreateThread(wt_net_main, "rbx-network-io", NULL);
+  g_wt_net = weblox_create_thread(wt_net_main, "rbx-network-io", NULL);
   if (g_wt_net) {
     g_wt_net_running = 1;
     SDL_DetachThread(g_wt_net);
