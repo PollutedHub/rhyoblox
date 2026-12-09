@@ -1101,6 +1101,8 @@ u32 w2c_env_emscripten_get_gamepad_status(struct w2c_env* env, u32 index, u32 ou
  * write.  One line per event:
  *   key down|up <SDL scancode>        e.g. "key down 44" (Space)
  *   mouse move <fx> <fy>              position as 0..1 of the window
+ *   mouse rel <dx> <dy>               relative movement in pixels (camera)
+ *   mouse warp <fx> <fy>              set the position, no movement event
  *   mouse down|up <1|2|3> <fx> <fy>   left, middle, right
  *   wheel <dy>                        +1 = one notch up
  *   pad button <0-16> <0..1>          virtual standard gamepad (6/7 = LT/RT)
@@ -1138,6 +1140,22 @@ static void pipe_line(char* line) {
     e.key.mod = g_pipe_mod;
     e.key.down = down;
     SDL_PushEvent(&e);
+    return;
+  }
+  if (sscanf(line, "mouse rel %f %f", &a, &b) == 2) {
+    /* relative movement in pixels: what turns the camera (movementX/Y) */
+    e.type = SDL_EVENT_MOUSE_MOTION;
+    e.motion.timestamp = SDL_GetTicksNS();
+    e.motion.windowID = wid;
+    g_pipe_x += a; g_pipe_y += b;
+    e.motion.x = g_pipe_x; e.motion.y = g_pipe_y;
+    e.motion.xrel = a; e.motion.yrel = b;
+    SDL_PushEvent(&e);
+    return;
+  }
+  if (sscanf(line, "mouse warp %f %f", &a, &b) == 2) {
+    /* put the pointer somewhere without a movement event (no camera turn) */
+    g_pipe_x = a * (float)g_width; g_pipe_y = b * (float)g_height;
     return;
   }
   if (sscanf(line, "mouse move %f %f", &a, &b) == 2) {
