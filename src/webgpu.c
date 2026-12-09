@@ -22,10 +22,20 @@
 // returns the host device-table handle, but the engine has not reached it in a
 // measured run yet.  Without a linked library the whole layer stays inert and
 // only logs.
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include "host.h"
 #include "guest.h"
 #include "webgpu.h"
 #include "window.h"
+#include "status.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -54,6 +64,13 @@ static WGPUQueue g_queue;
 static u32 g_preinit_device;
 static u64 g_shaders, g_pipelines, g_command_buffers, g_submits, g_draws, g_presents;
 static u64 g_drop_status, g_drop_handle, g_drop_no_encoder;
+static WGPUTextureFormat g_surface_format; /* as last configured (by the engine, or by the cover) */
+static u32 g_surface_w, g_surface_h;
+static int g_surface_engine;               /* the engine has configured the surface itself */
+#if defined(WEBLOX_HAVE_DAWN_SURFACE)
+static int cover_active(void);
+static void cover_engine_frame(void);
+#endif
 static int g_stall_log_cached = -1;
 static int g_present_drop_log_cached = -1;
 static int g_present_clear_cached = -1;
@@ -1796,6 +1813,8 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     WGPUTextureFormat fmts[8];
     size_t nf = 0;
     WGPUSurfaceConfiguration c = gpu_surface_config(a1, fmts, &nf);
+    c.usage |= WGPUTextureUsage_CopyDst; /* the host copies frames (and the loading cover) into it */
+    g_surface_format = c.format; g_surface_w = c.width; g_surface_h = c.height; g_surface_engine = 1;
     if (gpu_trace())
       fprintf(stderr, "[gpu] surface configure %ux%u fmt=%d usage=%x\n",
               c.width, c.height, (int)c.format, (unsigned)c.usage);
@@ -2275,6 +2294,15 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
 #if defined(WEBLOX_HAVE_DAWN) && defined(WEBLOX_HAVE_DAWN_SURFACE)
   (void)device;
   if (!g_surface) return;
+  if (cover_active()) {
+    /* the loading cover is on screen: the engine's frame is drawn (its work
+     * still runs) but not shown; it counts as a frame for the health line */
+    WGPUCommandBuffer cmd = (WGPUCommandBuffer)gpu_get(command_buffer);
+    if (cmd && g_queue) wgpuQueueSubmit(g_queue, 1, &cmd);
+    ++g_presents;
+    cover_engine_frame();
+    return;
+  }
   WGPUSurfaceTexture st;
   memset(&st, 0, sizeof st);
 #if defined(WEBLOX_HAVE_SDL3)
@@ -2402,6 +2430,207 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
   gpu_log_once("presentBrowserFrame (WebGPU surface not compiled in)");
 #endif
 }
+
+#if defined(WEBLOX_HAVE_DAWN) && defined(WEBLOX_HAVE_DAWN_SURFACE)
+/* ------------------------------------------------------------------------- */
+/* Loading cover (2026-12-09)                                                 */
+/* ------------------------------------------------------------------------- */
+/* With WEBLOX_COVER=1 a launcher (Rhyolite) draws its loading screen and the
+ * client shows it in its own window until the game is playable: the launcher
+ * renders frames into a shared memory section "Local\rhyoblox-cover-<pid>",
+ * the client uploads the newest one and presents it, and the engine's frames
+ * are drawn but not shown.  The client drops the cover itself once the page's
+ * loading screen is gone and the engine is presenting smoothly (8+ frames in
+ * the last second), at once on a failed join, 45 s after "in-game" at most,
+ * and 180 s after start at most; or when the launcher clears `active`.
+ * Section layout (u32 little-endian): 0 magic 'RCVR', 4 version 1,
+ * 8 active, 12 width, 16 height, 20 stride, 24 seq (after each frame),
+ * 28 done (set by the client when the cover has gone); pixels BGRA from 64. */
+#define COVER_MAGIC 0x52564352u
+#define COVER_PIXELS 64u
+static int g_cover_state = -1;  /* -1 not decided, 0 off/finished, 1 waiting for the section, 2 showing */
+static unsigned char* g_cover_map;
+static u64 g_cover_since, g_cover_ingame, g_cover_last_present, g_cover_probe;
+static u32 g_cover_seq = 0xFFFFFFFFu;
+static WGPUTexture g_cover_tex;
+static u32 g_cover_tw, g_cover_th;
+static WGPUTextureFormat g_cover_tf;
+static u64 g_engine_frames[16];
+static unsigned g_engine_frame_i;
+#if defined(_WIN32)
+static void* g_cover_handle;
+#endif
+
+static u64 cover_now(void) {
+#if defined(WEBLOX_HAVE_SDL3)
+  return SDL_GetTicksNS();
+#else
+  return 0;
+#endif
+}
+static u32 cover_u32(u32 off) { u32 v; memcpy(&v, g_cover_map + off, 4); return v; }
+
+static void cover_finish(const char* why) {
+  if (g_cover_state == 0) return;
+  fprintf(stderr, "[cover] loading cover off: %s\n", why);
+  if (g_cover_map) { u32 one = 1; memcpy(g_cover_map + 28, &one, 4); }
+#if defined(_WIN32)
+  if (g_cover_map) UnmapViewOfFile(g_cover_map);
+  if (g_cover_handle) CloseHandle((HANDLE)g_cover_handle);
+  g_cover_handle = NULL;
+#endif
+  g_cover_map = NULL;
+  if (g_cover_tex) { wgpuTextureRelease(g_cover_tex); g_cover_tex = NULL; }
+  g_cover_state = 0;
+}
+
+static int cover_active(void) { return g_cover_state == 2; }
+
+static void cover_engine_frame(void) {
+  g_engine_frames[g_engine_frame_i++ % 16] = cover_now();
+}
+
+/* the engine is presenting smoothly: 8 of the last frames inside one second */
+static int cover_engine_smooth(u64 now) {
+  int n = 0;
+  for (int i = 0; i < 16; ++i)
+    if (g_engine_frames[i] && now - g_engine_frames[i] < 1000000000ull) ++n;
+  return n >= 8;
+}
+
+static void cover_open(void) {
+#if defined(_WIN32)
+  char name[64];
+  snprintf(name, sizeof name, "Local\\rhyoblox-cover-%lu", (unsigned long)GetCurrentProcessId());
+  HANDLE h = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
+  if (!h) return;
+  unsigned char* map = (unsigned char*)MapViewOfFile(h, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0);
+  if (!map) { CloseHandle(h); return; }
+  g_cover_handle = h;
+  g_cover_map = map;
+  if (cover_u32(0) != COVER_MAGIC) { cover_finish("bad section"); return; }
+  g_cover_state = 2;
+  fprintf(stderr, "[cover] loading cover on (from the launcher)\n");
+#endif
+}
+
+/* (re)configure the surface ourselves until the engine does */
+static int cover_surface(void) {
+  int w = 0, h = 0;
+  weblox_window_pixel_size(&w, &h);
+  if (w <= 0 || h <= 0) return 0;
+  if (g_surface_engine) return 1;
+  if (g_surface_format && (u32)w == g_surface_w && (u32)h == g_surface_h) return 1;
+  WGPUSurfaceConfiguration c;
+  memset(&c, 0, sizeof c);
+  c.device = g_device;
+  c.format = WGPUTextureFormat_BGRA8Unorm;
+  c.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopyDst;
+  c.width = (u32)w; c.height = (u32)h;
+  c.presentMode = WGPUPresentMode_Mailbox;
+  c.alphaMode = WGPUCompositeAlphaMode_Auto;
+  wgpuSurfaceConfigure((WGPUSurface)g_surface, &c);
+  g_surface_format = c.format; g_surface_w = c.width; g_surface_h = c.height;
+  return 1;
+}
+
+void webgpu_cover_tick(void) {
+  if (g_cover_state == 0) return;
+  const u64 now = cover_now();
+  if (g_cover_state < 0) {
+    const char* e = getenv("WEBLOX_COVER");
+    g_cover_state = (e && *e == '1') ? 1 : 0;
+    g_cover_since = now;
+    if (!g_cover_state) return;
+  }
+  if (g_cover_state == 1) { /* the launcher creates the section right after starting us */
+    if (now - g_cover_probe < 100000000ull) return;
+    g_cover_probe = now;
+    cover_open();
+    if (g_cover_state == 1 && now - g_cover_since > 10000000000ull) { g_cover_state = 0; fprintf(stderr, "[cover] no loading cover from the launcher\n"); }
+    if (g_cover_state != 2) return;
+  }
+  /* when it ends */
+  const char* st = weblox_status_state();
+  if (!cover_u32(8)) { cover_finish("the launcher took it down"); return; }
+  if (!strcmp(st, "join-failed") || !strcmp(st, "left") || !strcmp(st, "gpu-lost")) { cover_finish(st); return; }
+  if (!strcmp(st, "in-game")) {
+    if (!g_cover_ingame) g_cover_ingame = now;
+    if (cover_engine_smooth(now)) { cover_finish("in game"); return; }
+    if (now - g_cover_ingame > 45000000000ull) { cover_finish("in game (45 s)"); return; }
+  }
+  if (now - g_cover_since > 180000000000ull) { cover_finish("180 s"); return; }
+  /* show the newest frame, about 30 times a second */
+  if (now - g_cover_last_present < 33000000ull || !g_device || !g_queue || !g_surface) return;
+  g_cover_last_present = now;
+  if (!cover_surface()) return;
+  u32 w = cover_u32(12), h = cover_u32(16), stride = cover_u32(20), seq = cover_u32(24);
+  if (!w || !h || w > 7680 || h > 4320 || stride < w * 4) return;
+  if (!g_cover_tex || g_cover_tw != w || g_cover_th != h || g_cover_tf != g_surface_format) {
+    if (g_cover_tex) wgpuTextureRelease(g_cover_tex);
+    WGPUTextureDescriptor td;
+    memset(&td, 0, sizeof td);
+    td.usage = WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
+    td.dimension = WGPUTextureDimension_2D;
+    td.size.width = w; td.size.height = h; td.size.depthOrArrayLayers = 1;
+    td.format = g_surface_format;
+    td.mipLevelCount = 1; td.sampleCount = 1;
+    g_cover_tex = wgpuDeviceCreateTexture(g_device, &td);
+    g_cover_tw = w; g_cover_th = h; g_cover_tf = g_surface_format; g_cover_seq = 0xFFFFFFFFu;
+    if (!g_cover_tex) return;
+  }
+  if (seq != g_cover_seq) {
+    g_cover_seq = seq;
+    const unsigned char* px = g_cover_map + COVER_PIXELS;
+    unsigned char* tmp = NULL;
+    if (g_surface_format == WGPUTextureFormat_RGBA8Unorm || g_surface_format == WGPUTextureFormat_RGBA8UnormSrgb) {
+      tmp = (unsigned char*)malloc((size_t)stride * h); /* the launcher draws BGRA */
+      if (!tmp) return;
+      for (u32 i = 0; i < stride * h; i += 4) { tmp[i] = px[i + 2]; tmp[i + 1] = px[i + 1]; tmp[i + 2] = px[i]; tmp[i + 3] = px[i + 3]; }
+      px = tmp;
+    }
+    WGPUTexelCopyTextureInfo dst;
+    memset(&dst, 0, sizeof dst);
+    dst.texture = g_cover_tex; dst.aspect = WGPUTextureAspect_All;
+    WGPUTexelCopyBufferLayout layout;
+    memset(&layout, 0, sizeof layout);
+    layout.bytesPerRow = stride; layout.rowsPerImage = h;
+    WGPUExtent3D ex = {w, h, 1};
+    wgpuQueueWriteTexture(g_queue, &dst, px, (size_t)stride * h, &layout, &ex);
+    free(tmp);
+  }
+  WGPUSurfaceTexture stex;
+  memset(&stex, 0, sizeof stex);
+  wgpuSurfaceGetCurrentTexture((WGPUSurface)g_surface, &stex);
+#if defined(WGPU_STRLEN)
+  if (stex.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
+      stex.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+#else
+  if (stex.status != WGPUSurfaceGetCurrentTextureStatus_Success) {
+#endif
+    if (stex.texture) wgpuTextureRelease(stex.texture);
+    g_surface_w = 0; /* configure again next time (size changed) */
+    return;
+  }
+  u32 sw = wgpuTextureGetWidth(stex.texture), sh = wgpuTextureGetHeight(stex.texture);
+  WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
+  if (enc) {
+    WGPUTexelCopyTextureInfo from, to;
+    memset(&from, 0, sizeof from); memset(&to, 0, sizeof to);
+    from.texture = g_cover_tex; from.aspect = WGPUTextureAspect_All;
+    to.texture = stex.texture; to.aspect = WGPUTextureAspect_All;
+    WGPUExtent3D ex = {w < sw ? w : sw, h < sh ? h : sh, 1};
+    wgpuCommandEncoderCopyTextureToTexture(enc, &from, &to, &ex);
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
+    if (cb) { wgpuQueueSubmit(g_queue, 1, &cb); wgpuCommandBufferRelease(cb); }
+    wgpuCommandEncoderRelease(enc);
+    wgpuSurfacePresent((WGPUSurface)g_surface);
+  }
+  wgpuTextureRelease(stex.texture);
+}
+#else
+void webgpu_cover_tick(void) {}
+#endif
 
 void webgpu_shutdown(void) {
   if (wc_present_drop_log())

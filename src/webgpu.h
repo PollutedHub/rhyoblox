@@ -52,6 +52,9 @@ void webgpu_object_stats(unsigned* live, unsigned long long* released,
 // rendered into and a finished command buffer.  Copies the texture to the
 // native surface and presents it.  No-op without a surface.
 void webgpu_present(u32 device, u32 texture, u32 command_buffer);
+// The launcher's loading screen in this window (WEBLOX_COVER=1): call once per
+// host loop turn; it presents the newest cover frame and decides when it ends.
+void webgpu_cover_tick(void);
 
 // Generic import entry point: arguments are raw wasm ABI values from WC.h.
 // Each u64 holds one argument; f32/f64 arrive as their bit pattern and pointer

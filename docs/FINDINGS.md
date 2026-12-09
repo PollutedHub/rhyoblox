@@ -2,6 +2,23 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### The launcher's loading screen inside the client window (2026-12-09)
+
+Before the engine's first frame the window is black, and the page's own
+loading screen (HTML in the browser) does not exist here; the engine then
+draws its in-game "Joining server" card. With `WEBLOX_COVER=1` the client
+shows the launcher's loading screen instead, in its own window: the launcher
+renders frames (BGRA) into the shared section `Local\rhyoblox-cover-<pid>`
+and `webgpu_cover_tick` (once per loop turn, ~30 a second) uploads the newest
+one and presents it, configuring the surface itself until the engine does.
+While the cover is up `webgpu_present` still submits the engine's command
+buffer and counts the frame, but does not show it. The client drops the cover
+when the page's loading screen would go (`in-game`) and the engine presents 8+
+frames inside a second; at once on `join-failed`, `left` or `gpu-lost`; 45 s
+after `in-game` or 180 s after start at most; or when the launcher clears the
+section's `active` word. It then sets `done` so the launcher stops drawing.
+Not yet confirmed by a run.
+
 ### Status: "joined" before "in-game" (2026-12-09)
 
 `EXPERIENCE JOINED` used to set the status file's state to `in-game`, about

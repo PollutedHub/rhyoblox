@@ -1077,6 +1077,7 @@ int main(int argc, char** argv) {
     // display.  Measuring it apart from the engine turn is what makes the
     // engine number comparable between two builds.
     weblox_window_present();
+    webgpu_cover_tick();
     const long long p_present = now_ns();
     {
       /* [spike]: a loop turn over 150 ms, split into where the time went and
