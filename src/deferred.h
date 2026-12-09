@@ -68,4 +68,8 @@ int weblox_threads_live(void);
 /* Minimum time between engine turns (an FPS cap); 0 = uncapped. */
 void weblox_deferred_set_turn_interval_ns(unsigned long long ns);
 
+/* Pump passes that skipped the engine turn because the previous one was
+ * still parked (diagnostics). */
+unsigned long long weblox_deferred_turns_deferred(void);
+
 #endif

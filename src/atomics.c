@@ -60,6 +60,17 @@ static ready_item* g_ready_tail;
 // Bounded fallback: a lost guest writer must not turn every boot wait into an
 // endless synthetic counter loop.
 static unsigned g_synthetic_wakes;
+// Diagnostics: main-thread waits that blocked the host loop, and parks.
+static unsigned long long g_main_waits, g_main_block_ns, g_main_nested, g_main_parks;
+void weblox_atomic_main_stats(unsigned long long* waits,
+                              unsigned long long* blocked_ns,
+                              unsigned long long* nested_callbacks,
+                              unsigned long long* parks) {
+  if (waits) *waits = __atomic_load_n(&g_main_waits, __ATOMIC_RELAXED);
+  if (blocked_ns) *blocked_ns = __atomic_load_n(&g_main_block_ns, __ATOMIC_RELAXED);
+  if (nested_callbacks) *nested_callbacks = __atomic_load_n(&g_main_nested, __ATOMIC_RELAXED);
+  if (parks) *parks = __atomic_load_n(&g_main_parks, __ATOMIC_RELAXED);
+}
 
 int weblox_atomic_init(void) {
   if (!g_lock) g_lock = SDL_CreateMutex();
@@ -139,12 +150,22 @@ static u32 wait_for_value(wasm_rt_shared_memory_t* memory, u32 address,
   }
 
   const int infinite = timeout_ns < 0;
-  u64 deadline = infinite ? 0 : SDL_GetTicksNS() + (u64)timeout_ns;
+  const u64 began = SDL_GetTicksNS();
+  u64 deadline = infinite ? 0 : began + (u64)timeout_ns;
   SDL_LockMutex(g_lock);
   u64 current = load_word(bytes, width);
   if (current != expected || timeout_ns == 0) {
     SDL_UnlockMutex(g_lock);
     return current != expected ? 1u : 2u;
+  }
+  const int main_block = weblox_fiber_on_main_thread();
+  if (main_block) {
+    static int told;
+    if (!told) {
+      told = 1;
+      fprintf(stderr, "[atom] main thread blocked in a wait (addr=%u width=%u); "
+              "callbacks run nested until it returns\n", address, width);
+    }
   }
 
   waiter wait;
@@ -185,6 +206,7 @@ static u32 wait_for_value(wasm_rt_shared_memory_t* memory, u32 address,
           w2c_WebClient* inst = weblox_fiber_instance();
           for (int i = 0; i < 64; ++i) {
             if (!weblox_deferred_service(inst, &callback_trap)) break;
+            __atomic_add_fetch(&g_main_nested, 1, __ATOMIC_RELAXED);
             if (callback_trap != WASM_RT_TRAP_NONE) break;
           }
         }
@@ -218,6 +240,10 @@ static u32 wait_for_value(wasm_rt_shared_memory_t* memory, u32 address,
   if (*link) *link = wait.next;
   SDL_UnlockMutex(g_lock);
   SDL_DestroyCondition(wait.ready);
+  if (main_block) {
+    __atomic_add_fetch(&g_main_waits, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_main_block_ns, SDL_GetTicksNS() - began, __ATOMIC_RELAXED);
+  }
 
   if (callback_trap != WASM_RT_TRAP_NONE) {
     fprintf(stderr, "[atom] deferred callback trapped: %s\n",
@@ -305,6 +331,7 @@ u32 weblox_atomic_wait_js(wasm_rt_shared_memory_t* memory, u32 address,
   while (*link) link = &(*link)->next;
   *link = &wait;
   SDL_UnlockMutex(g_lock);
+  __atomic_add_fetch(&g_main_parks, 1, __ATOMIC_RELAXED);
   u32 code = weblox_fiber_park();
 
   // A notify consumes the waiter; a deadline/value wake does too.  In either

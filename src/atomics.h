@@ -40,6 +40,15 @@ void weblox_atomic_pump(void);
 // import when a host-side post must release a worker parked on its mailbox.
 void weblox_atomic_wake_addr(u32 address);
 
+// Main-thread waits that had to block the host loop (the guest used a raw
+// memory.atomic.wait on main, or a JSPI wait reached from the host stack):
+// how many, how long in total, and how many callbacks ran nested inside them.
+// Diagnostics for the [health] / [gap] lines; values are running totals.
+void weblox_atomic_main_stats(unsigned long long* waits,
+                              unsigned long long* blocked_ns,
+                              unsigned long long* nested_callbacks,
+                              unsigned long long* parks);
+
 int weblox_atomic_init(void);   // idempotent; returns 1 on success
 void weblox_atomic_free(void);  // safe to call more than once
 

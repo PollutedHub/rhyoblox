@@ -359,6 +359,8 @@ static int live_root_count(void) {
 // starting another turn here would run two main loops on the same instance;
 // measured 2026-12-05 this re-entered the RSL task queue and panicked with
 // `4472ae0-Event,10`.  Callback roots may still run while a turn is parked.
+static unsigned long long g_turns_deferred;
+unsigned long long weblox_deferred_turns_deferred(void) { return g_turns_deferred; }
 static int live_turn_root(void) {
   for (int i = 0; i < LIVE_ROOT_LIMIT; ++i)
     if (g_live_roots[i].handle && g_live_roots[i].kind == ROOT_TURN) return 1;
@@ -532,6 +534,7 @@ int weblox_deferred_pump(w2c_WebClient* inst) {
       // The previous turn is parked inside main_loop_iteration.  The browser
       // only schedules the next turn after its promise resolves; launching a
       // second one re-enters the RSL task queue and panics.
+      ++g_turns_deferred;
       if (wc_def_log())
         fprintf(stderr, "[def] turn deferred: previous turn still parked\n");
     } else if (g_last_turn_ns &&

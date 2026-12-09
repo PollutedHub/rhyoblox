@@ -2,6 +2,49 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Main thread ran with canBlock=1; Chrome runs it with canBlock=0 (2026-12-09)
+
+Build `c90b060`, 2026-12-09 04:17: after 721 s in game the client died with
+`FatalRuntimeError (RSL - panic: 4472ae0-Event,10)` then `abort()`. The
+engine's own log line names the thread: `...,721.411804,f362c0,6` and
+`0xf362c0` = 15950528 = the main thread's pthread (`[mailbox] main
+id=15950528`). Nothing unusual precedes it (input, heartbeats, `Tick` lines).
+
+WebClient.js initialises the main thread with
+`function us(e){...var r=!je;try{Atomics.wait(m,0,0,0),r=!0}catch{}
+sn(e,!fe,1,r,262144,!1),U.threadInitTLS()}`: `canBlock` is true only if a
+synchronous `Atomics.wait` succeeds, and on a page's main thread it throws, so
+Chrome always runs main with **canBlock=0**. `src/thread.c` passed **1**. With
+canBlock=1 the engine blocks main with a raw `memory.atomic.wait`, and the
+host can only keep the page alive there by running other callbacks *nested
+inside that wait* (`atomics.c` `wait_for_value`, `service_callbacks`) - a
+re-entry Chrome never performs. With canBlock=0 the engine takes the paths it
+takes in Chrome: emscripten's busy-wait for pthread locks (guest code only,
+no foreign callbacks) and `__asyncjs__rbxFutexWaitMainJspi` (a JSPI wait: the
+host parks the fiber, as before). The 2026-12-06 entry already tied this panic
+to re-entering the RSL task queue; nested callbacks are the remaining way to do
+that, so this is the suspected cause. `WEBLOX_MAIN_CAN_BLOCK=1` restores the
+old value; the log states `[thread] main canBlock=0 (as in Chrome)`.
+
+Stutter, same run: no `[spike]` line (no single loop turn over 150 ms) yet
+many `freezes>250ms`, so frames went missing across many short turns. Two
+changes and one diagnostic:
+
+- the main-thread nested waits above polled their word in 4 ms condition
+  waits, and on Windows every timed wait rounds up to the process timer tick
+  (15.6 ms by default; since Windows 10 2004 another program raising it no
+  longer applies to this one). `main.c` now raises the tick to 1 ms with
+  `timeBeginPeriod(1)` (winmm loaded at run time), as a browser does while
+  animating; `WEBLOX_TIMER_1MS=0` opts out. Worker waits use the same 4 ms
+  polls and benefit too.
+- `[freeze] N ms without a frame at t=..s` is printed by default (at most one
+  per 2 s) for a present gap over 250 ms: loop turns, the longest turn split
+  into engine/host/present, how many turns were skipped because the previous
+  one was parked, main-thread blocking waits (count, ms, nested callbacks),
+  JSPI parks, and HTTP parks.
+
+Not yet confirmed by a run.
+
 ### Error 260 / "actions do nothing": QUIC was only serviced between frames; now on its own thread (2026-12-08)
 
 Build `6cb595b`, 2026-12-08 23:03, place 72858262610964, ended in the

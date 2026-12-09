@@ -72,9 +72,27 @@ static void guarded_call(w2c_WebClient* inst, void (*fn)(w2c_WebClient*)) {
   weblox_runtime_restore(&saved);
 }
 
+/* canBlock for the main thread.  WebClient.js `us` (the page's
+ * _emscripten_init_main_thread_js) passes `r`, which is true only if a
+ * synchronous Atomics.wait succeeds - and on a page's main thread it throws -
+ * so Chrome runs the engine's main thread with canBlock=0:
+ *   function us(e){...var r=!je;try{Atomics.wait(m,0,0,0),r=!0}catch{}
+ *                  sn(e,!fe,1,r,262144,!1),U.threadInitTLS()}
+ * The host used to pass 1.  The engine then waited on main with a raw
+ * memory.atomic.wait, which the host can only service by running other
+ * callbacks nested inside that wait - a re-entry Chrome never does - instead
+ * of its own main-thread paths (emscripten's busy-wait for pthread locks,
+ * __asyncjs__rbxFutexWaitMainJspi for JSPI waits).  That nesting is the
+ * suspected source of `RSL - panic: 4472ae0-Event,10`, which hits the main
+ * thread (2026-12-09: after 721 s in game, tid f362c0 = main).
+ * WEBLOX_MAIN_CAN_BLOCK=1 restores the old value. */
 static void thread_init_fn(w2c_WebClient* inst) {
+  const char* e = getenv("WEBLOX_MAIN_CAN_BLOCK");
+  const u32 can_block = (e && *e == '1') ? 1u : 0u;
+  fprintf(stderr, "[thread] main canBlock=%u%s\n", can_block,
+          can_block ? " (WEBLOX_MAIN_CAN_BLOCK)" : " (as in Chrome)");
   w2c_WebClient_0x5Femscripten_thread_init(inst, g_pending_main_ptr, 1u, 1u,
-                                            1u, 262144u, 0u);
+                                            can_block, 262144u, 0u);
 }
 
 static void tls_init_fn(w2c_WebClient* inst) {

@@ -17,6 +17,7 @@
 #include "weblox_build_info.h"
 #ifdef WEBLOX_HAVE_SDL3
 #include "deferred.h"
+#include "atomics.h"
 #include "fibers.h"
 #endif
 #ifdef WEBLOX_USE_HTTP
@@ -736,6 +737,23 @@ int main(int argc, char** argv) {
   // After wasm_rt_init so it sits in front of the runtime's own handler; the
   // 8 GiB span covers wasm32 guard pages, which are guest faults, not crashes.
   weblox_crash_report_install(g_mem.data, 8ull << 30);
+#ifdef _WIN32
+  /* Windows rounds every timed wait (condition variables, Sleep) up to the
+   * process timer tick, 15.6 ms by default; since Windows 10 2004 another
+   * program raising it no longer helps this one.  The engine's workers poll
+   * guest words in 4 ms condition waits (atomics.c: the published engine's
+   * Atomics.notify does not reach the host), so each wake could come up to
+   * 15.6 ms late: worker jobs finished late and frames hitched.  A browser
+   * raises the tick to 1 ms while a page is animating; so does this.
+   * WEBLOX_TIMER_1MS=0 leaves the system default. */
+  if (!(getenv("WEBLOX_TIMER_1MS") && *getenv("WEBLOX_TIMER_1MS") == '0')) {
+    HMODULE winmm = LoadLibraryA("winmm.dll");
+    typedef unsigned (WINAPI * tbp_fn)(unsigned);
+    tbp_fn tbp = winmm ? (tbp_fn)(void*)GetProcAddress(winmm, "timeBeginPeriod") : NULL;
+    if (tbp && tbp(1) == 0) fprintf(stderr, "[host] timer resolution 1 ms\n");
+    else fprintf(stderr, "[host] timer resolution unchanged (winmm unavailable)\n");
+  }
+#endif
   weblox_asm_const_init();
 #ifdef WEBLOX_HAVE_SDL3
   weblox_fibers_init();
@@ -1030,6 +1048,33 @@ int main(int argc, char** argv) {
           if (gap > worst_gap_ns) worst_gap_ns = gap;
           if (gap > 250000000LL) ++stalls_over_250ms;
           health_note_frame(gap);
+          {
+            /* [freeze]: a frame that took over 250 ms to show (at most one
+             * line per 2 s).  A long engine/host/present turn names its part;
+             * otherwise the loop kept turning without a frame, and the counts
+             * say why: the engine turn parked (deferred turns), or the main
+             * thread blocked inside a wait running callbacks nested. */
+            static long long last_freeze;
+            static unsigned long long b_waits, b_block, b_nested, b_parks, b_def;
+            unsigned long long waits, block, nested, parks, def;
+            weblox_atomic_main_stats(&waits, &block, &nested, &parks);
+            def = weblox_deferred_turns_deferred();
+            if (gap > 250000000LL && p_present - last_freeze > 2000000000LL) {
+              last_freeze = p_present;
+              fprintf(stderr,
+                      "[freeze] %lld ms without a frame at t=%llds: %lld loop turns,"
+                      " longest %lld ms (engine %lld, host %lld, present %lld) |"
+                      " turn parked %llux, main waits %llu (%llu ms blocked, %llu"
+                      " nested callbacks), parks %llu | http parks %lu\n",
+                      gap / 1000000, (p_present - t_loop) / 1000000000LL, gap_turns,
+                      gap_max_turn_ns / 1000000, gap_max_engine_ns / 1000000,
+                      gap_max_host_ns / 1000000, gap_max_present_ns / 1000000,
+                      def - b_def, waits - b_waits, (block - b_block) / 1000000ull,
+                      nested - b_nested, parks - b_parks,
+                      parks_now - gap_parks_base);
+            }
+            b_waits = waits; b_block = block; b_nested = nested; b_parks = parks; b_def = def;
+          }
           if (stall_log && gap > 250000000LL)
             fprintf(stderr,
                     "[gap] t=%lldms gap=%lldms turns=%lld max_turn=%lldms"

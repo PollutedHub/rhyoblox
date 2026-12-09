@@ -216,6 +216,9 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- Main thread now starts with canBlock=0 as Chrome does (suspected cause of
+  `RSL - panic: 4472ae0-Event,10`), 1 ms Windows timer tick, and a default
+  `[freeze]` line explaining missing frames (2026-12-09).
 - Error 260 / actions not reaching the server: QUIC I/O ran only between
   frames, so a long frame starved ACKs and retransmissions; it now runs on its
   own network thread (2026-12-08).
