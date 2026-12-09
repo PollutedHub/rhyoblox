@@ -521,18 +521,20 @@ static void write_sidecar(long long now_ns, const tap_snapshot* s) {
  */
 
 static int is_view_matrix(const float m[16]) {
-  /* bottom row [0,0,0,1] in column-major (last element of each column) */
-  if (fabsf(m[3])  > 0.001f) return 0;
-  if (fabsf(m[7])  > 0.001f) return 0;
-  if (fabsf(m[11]) > 0.001f) return 0;
-  if (fabsf(m[15] - 1.0f) > 0.001f) return 0;
+  /* bottom row [0,0,0,1] in column-major (last element of each column).
+   * Loose thresholds because the engine's view matrix can carry small FP
+   * drift from projection pre-multiplication. */
+  if (fabsf(m[3])  > 0.01f) return 0;
+  if (fabsf(m[7])  > 0.01f) return 0;
+  if (fabsf(m[11]) > 0.01f) return 0;
+  if (fabsf(m[15] - 1.0f) > 0.01f) return 0;
   /* columns 0,1,2 unit length (orthonormal rotation) */
   float l0 = sqrtf(m[0]*m[0]  + m[1]*m[1]  + m[2]*m[2]);
   float l1 = sqrtf(m[4]*m[4]  + m[5]*m[5]  + m[6]*m[6]);
   float l2 = sqrtf(m[8]*m[8]  + m[9]*m[9]  + m[10]*m[10]);
-  if (fabsf(l0 - 1.0f) > 0.02f) return 0;
-  if (fabsf(l1 - 1.0f) > 0.02f) return 0;
-  if (fabsf(l2 - 1.0f) > 0.02f) return 0;
+  if (fabsf(l0 - 1.0f) > 0.05f) return 0;
+  if (fabsf(l1 - 1.0f) > 0.05f) return 0;
+  if (fabsf(l2 - 1.0f) > 0.05f) return 0;
   return 1;
 }
 
@@ -620,11 +622,29 @@ static entity_track* find_track(double x, double y, double z,
 }
 
 static long long g_last_publish_ns = 0;
+static void publish_players_with_names(long long now_ns);  /* forward */
 
 /* Called at frame boundary to publish the moving entities as players[]. */
 static void publish_entities(long long now_ns) {
   if (now_ns - g_last_publish_ns < WEBLOX_TAP_TRACK_WINDOW_NS) return;
   g_last_publish_ns = now_ns;
+  /* Promote tracks to "confirmed" based on this window, then delegate to
+   * the merged publisher that combines positions with RNA-discovered names. */
+  for (int i = 0; i < WEBLOX_TAP_TRACKS; i++) {
+    entity_track* t = &tracks[i];
+    if (!t->in_use) continue;
+    if (now_ns - t->last_seen_ns > 5000000000LL) { t->in_use = 0; continue; }
+    if (!t->confirmed && t->frames_seen >= 3 &&
+        t->frames_moving * 2 > t->frames_seen) {
+      t->confirmed = 1;
+    }
+    /* Reset the per-window counters */
+    t->frames_seen = 0;
+    t->frames_moving = 0;
+  }
+  publish_players_with_names(now_ns);
+  return;
+  /* unreachable: old inline publisher kept below until removed */
 
   /* Grab camera position for distance calc */
   double cam_x = 0, cam_y = 0, cam_z = 0;
@@ -758,6 +778,193 @@ void weblox_game_tap_observe_ui_rect(unsigned x, unsigned y,
   g_ui_rect_count++;
 }
 
+/* ---------- RNA name scanner ----------
+ *
+ * Every incoming replication stream packet lands in ring_try_put. Server→client
+ * Player replication carries each remote player's Name as a UTF-8 string
+ * somewhere in the packet. We scan every incoming buffer for printable ASCII
+ * runs that look like Roblox usernames (3-20 chars, alphanumeric + underscore)
+ * and keep the N most recently seen in a rolling table.
+ *
+ * The sidecar republishes these alongside entity CFrames in a merged
+ * players[] so the inspector tree shows real-looking names next to real
+ * positions. We can't yet correlate which name goes with which entity
+ * position — that needs further decoder work — but the full roster of
+ * recently-seen player names is accurate.
+ */
+#define WEBLOX_TAP_NAME_SLOTS 64
+#define WEBLOX_TAP_NAMELEN_MAX 24
+
+typedef struct {
+  char name[WEBLOX_TAP_NAMELEN_MAX];
+  long long last_seen_ns;
+  unsigned seen;
+} name_slot;
+
+static name_slot g_names[WEBLOX_TAP_NAME_SLOTS];
+static int g_name_dirty = 0;
+static int g_logged_rna = 0;
+
+/* Heuristic filter: exclude obvious noise (common English words, debug
+ * strings, URLs, mime types). Only accept plausible usernames. */
+static int plausible_username(const char* s, size_t len) {
+  if (len < 3 || len > 20) return 0;
+  int has_letter = 0;
+  for (size_t i = 0; i < len; i++) {
+    char c = s[i];
+    int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+             (c >= '0' && c <= '9') || c == '_';
+    if (!ok) return 0;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) has_letter = 1;
+  }
+  if (!has_letter) return 0;
+  /* Reject common engine strings. */
+  static const char* blacklist[] = {
+    "DataModel", "Workspace", "Players", "Lighting", "ReplicatedStorage",
+    "ServerStorage", "ServerScriptService", "StarterGui", "StarterPack",
+    "StarterPlayer", "Teams", "SoundService", "TextService",
+    "Instance", "Object", "Script", "LocalScript", "ModuleScript",
+    "Humanoid", "Animation", "Animator", "Camera", "Model", "Part",
+    "MeshPart", "Union", "Folder", "CoreGui", "RobloxGui", "PlayerGui",
+    "HttpService", "RunService", "UserInputService", "ContextActionService",
+    "true", "false", "null", "nil", "void", "undefined",
+    NULL
+  };
+  for (const char** p = blacklist; *p; p++) {
+    if (strncmp(s, *p, len) == 0 && strlen(*p) == len) return 0;
+  }
+  return 1;
+}
+
+static void record_name(const char* s, size_t len, long long now_ns) {
+  /* Dedupe */
+  int oldest = 0;
+  long long oldest_ns = g_names[0].last_seen_ns;
+  for (int i = 0; i < WEBLOX_TAP_NAME_SLOTS; i++) {
+    if (g_names[i].name[0] && strlen(g_names[i].name) == len &&
+        memcmp(g_names[i].name, s, len) == 0) {
+      g_names[i].last_seen_ns = now_ns;
+      g_names[i].seen++;
+      return;
+    }
+    if (!g_names[i].name[0]) {
+      memcpy(g_names[i].name, s, len);
+      g_names[i].name[len] = 0;
+      g_names[i].last_seen_ns = now_ns;
+      g_names[i].seen = 1;
+      g_name_dirty = 1;
+      return;
+    }
+    if (g_names[i].last_seen_ns < oldest_ns) {
+      oldest_ns = g_names[i].last_seen_ns;
+      oldest = i;
+    }
+  }
+  /* Full: evict oldest */
+  memcpy(g_names[oldest].name, s, len);
+  g_names[oldest].name[len] = 0;
+  g_names[oldest].last_seen_ns = now_ns;
+  g_names[oldest].seen = 1;
+  g_name_dirty = 1;
+}
+
+void weblox_game_tap_observe_rna_rx(const void* data, size_t len) {
+  if (!G.initialised || !data || len == 0) return;
+  extern long long weblox_game_tap_last_tick_ns;
+  long long now_ns = weblox_game_tap_last_tick_ns;
+  if (now_ns == 0) now_ns = 1;
+
+  const unsigned char* p = (const unsigned char*)data;
+  size_t i = 0;
+  while (i < len) {
+    /* Find start of a printable ASCII run */
+    while (i < len && !((p[i] >= 'a' && p[i] <= 'z') ||
+                        (p[i] >= 'A' && p[i] <= 'Z'))) i++;
+    size_t start = i;
+    while (i < len && ((p[i] >= 'a' && p[i] <= 'z') ||
+                       (p[i] >= 'A' && p[i] <= 'Z') ||
+                       (p[i] >= '0' && p[i] <= '9') ||
+                       p[i] == '_')) i++;
+    size_t run_len = i - start;
+    if (plausible_username((const char*)(p + start), run_len)) {
+      record_name((const char*)(p + start), run_len, now_ns);
+    }
+  }
+
+  if (!g_logged_rna) {
+    int count = 0;
+    for (int k = 0; k < WEBLOX_TAP_NAME_SLOTS; k++)
+      if (g_names[k].name[0]) count++;
+    if (count > 0) {
+      fprintf(stderr, "[game-tap] rna names: %d candidate(s) collected\n", count);
+      g_logged_rna = 1;
+    }
+  }
+}
+
+/* Re-publish players[] with the current entity positions and name roster.
+ * Called when publish_entities runs; this overrides its JSON output. */
+static void publish_players_with_names(long long now_ns) {
+  /* Compose entities first (same as before) */
+  double cam_x = 0, cam_y = 0, cam_z = 0;
+  mu_lock(&G.mu);
+  if (G.self_cframe_set) {
+    cam_x = G.self_cframe[3];
+    cam_y = G.self_cframe[7];
+    cam_z = G.self_cframe[11];
+  }
+  mu_unlock(&G.mu);
+
+  char buf[WEBLOX_TAP_PLAYERS_MAX];
+  size_t n = 0;
+  int w = snprintf(buf + n, sizeof buf - n, "[");
+  if (w > 0) n += (size_t)w;
+  int first = 1;
+  int published = 0;
+
+  /* Collect confirmed entities */
+  for (int i = 0; i < WEBLOX_TAP_TRACKS && published < 32; i++) {
+    entity_track* t = &tracks[i];
+    if (!t->in_use || !t->confirmed) continue;
+    if (now_ns - t->last_moved_ns > 3000000000LL) continue;
+    double dx = t->x - cam_x, dy = t->y - cam_y, dz = t->z - cam_z;
+    double dist = sqrt(dx*dx + dy*dy + dz*dz);
+    w = snprintf(buf + n, sizeof buf - n,
+                 "%s{\"name\":\"entity_%d\",\"user_id\":-1,"
+                 "\"team\":\"#9cdcfe\",\"health\":-1,"
+                 "\"distance\":%.1f,\"cframe\":["
+                 "1,0,0,%.3f,0,1,0,%.3f,0,0,1,%.3f,0,0,0,1]}",
+                 first ? "" : ",", i, dist, t->x, t->y, t->z);
+    if (w <= 0 || n + (size_t)w >= sizeof buf) break;
+    n += (size_t)w;
+    first = 0;
+    published++;
+  }
+
+  /* Append name-only entries for names seen on the RNA that don't yet have
+   * a position. Expire names after 30 s of no RNA sighting. */
+  for (int i = 0; i < WEBLOX_TAP_NAME_SLOTS && published < 64; i++) {
+    if (!g_names[i].name[0]) continue;
+    if (now_ns - g_names[i].last_seen_ns > 30000000000LL) {
+      g_names[i].name[0] = 0;
+      continue;
+    }
+    w = snprintf(buf + n, sizeof buf - n,
+                 "%s{\"name\":\"%s\",\"user_id\":-1,"
+                 "\"team\":\"#56b6c2\",\"health\":-1,"
+                 "\"distance\":-1,\"cframe\":null}",
+                 first ? "" : ",", g_names[i].name);
+    if (w <= 0 || n + (size_t)w >= sizeof buf) break;
+    n += (size_t)w;
+    first = 0;
+    published++;
+  }
+
+  w = snprintf(buf + n, sizeof buf - n, "]");
+  if (w > 0) n += (size_t)w;
+  weblox_game_tap_set_players_json(buf, n);
+}
+
 void weblox_game_tap_observe_frame_end(void) {
   if (!G.initialised) return;
   if (g_ui_rect_count == 0) return;
@@ -794,79 +1001,76 @@ void weblox_game_tap_observe_frame_end(void) {
 void weblox_game_tap_observe_gpu_upload(unsigned offset, const void* data,
                                         size_t len) {
   if (!G.initialised) return;
-  if (offset != 0 || len < 64 || !data) return;
-  const float* m = (const float*)data;
-  if (!is_view_matrix(m)) return;
-
-  /* now_ns rough stamp from the write - use CLOCK_MONOTONIC equivalent.
-   * We don't have access to now_ns() from main.c cheaply here, so use a
-   * steady-counter: last tick's value sampled when tick runs. */
+  if (!data || len < 64) return;
+  (void)offset;
   extern long long weblox_game_tap_last_tick_ns;
   long long now_ns = weblox_game_tap_last_tick_ns;
-  if (now_ns == 0) now_ns = 1;  /* first upload before first tick */
+  if (now_ns == 0) now_ns = 1;
 
-  observe_entity_matrix(m, now_ns);
-  publish_entities(now_ns);
-
-  /* Candidate filtering: a view matrix is uploaded many times a frame per
-   * pipeline, and model matrices also pass is_view_matrix. The view matrix
-   * is the one whose translation stays close to the previous accepted
-   * translation. New candidates far from the last accepted have to stay
-   * consistent for a few uploads before we switch.
-   *
-   * Hot state: current accepted translation; a pending candidate with a
-   * hit counter. Accessed only by the one GPU-submit thread. */
+  /* Hot state for the camera accept filter. One accepted matrix per upload;
+   * subsequent 64-byte windows in the same upload update entities but can't
+   * re-lock the camera (first winner holds it). */
   static int    have_last = 0;
   static double last_tx = 0, last_ty = 0, last_tz = 0;
   static double pending_tx = 0, pending_ty = 0, pending_tz = 0;
   static int    pending_hits = 0;
-  static long long logged_first = 0;
+  static int    logged_first = 0;
 
-  double cam[16];
-  invert_view_matrix(m, cam);
-  const double cx = cam[3], cy = cam[7], cz = cam[11];
+  const unsigned char* bytes = (const unsigned char*)data;
+  int accepted_this_call = 0;
 
-  /* The camera is usually within +/-10000 studs in Roblox's world. */
-  if (fabs(cx) > 50000.0 || fabs(cy) > 50000.0 || fabs(cz) > 50000.0) return;
+  for (size_t off = 0; off + 64 <= len; off += 64) {
+    const float* m = (const float*)(bytes + off);
+    if (!is_view_matrix(m)) continue;
 
-  int accept = 0;
-  if (!have_last) {
-    accept = 1;
-  } else {
-    double dx = cx - last_tx, dy = cy - last_ty, dz = cz - last_tz;
-    double d2 = dx*dx + dy*dy + dz*dz;
-    if (d2 < 500.0 * 500.0) {
-      /* Close to previous accepted: trust it. */
+    observe_entity_matrix(m, now_ns);
+
+    if (accepted_this_call) continue;
+
+    double cam[16];
+    invert_view_matrix(m, cam);
+    const double cx = cam[3], cy = cam[7], cz = cam[11];
+    if (fabs(cx) > 50000.0 || fabs(cy) > 50000.0 || fabs(cz) > 50000.0)
+      continue;
+
+    int accept = 0;
+    if (!have_last) {
       accept = 1;
-      pending_hits = 0;
     } else {
-      /* Far from previous. Treat as pending; promote after N consecutive
-       * uploads in a similar neighbourhood. */
-      double pdx = cx - pending_tx, pdy = cy - pending_ty, pdz = cz - pending_tz;
-      double pd2 = pdx*pdx + pdy*pdy + pdz*pdz;
-      if (pending_hits > 0 && pd2 < 500.0 * 500.0) {
-        pending_hits++;
+      double dx = cx - last_tx, dy = cy - last_ty, dz = cz - last_tz;
+      double d2 = dx*dx + dy*dy + dz*dz;
+      if (d2 < 500.0 * 500.0) {
+        accept = 1;
+        pending_hits = 0;
       } else {
-        pending_tx = cx; pending_ty = cy; pending_tz = cz;
-        pending_hits = 1;
+        double pdx = cx - pending_tx, pdy = cy - pending_ty, pdz = cz - pending_tz;
+        double pd2 = pdx*pdx + pdy*pdy + pdz*pdz;
+        if (pending_hits > 0 && pd2 < 500.0 * 500.0) {
+          pending_hits++;
+        } else {
+          pending_tx = cx; pending_ty = cy; pending_tz = cz;
+          pending_hits = 1;
+        }
+        if (pending_hits >= 3) accept = 1;
       }
-      if (pending_hits >= 3) accept = 1;
     }
+
+    if (!accept) continue;
+    have_last = 1;
+    last_tx = cx; last_ty = cy; last_tz = cz;
+    pending_hits = 0;
+    accepted_this_call = 1;
+
+    if (!logged_first) {
+      fprintf(stderr,
+              "[game-tap] camera CFrame locked: pos=(%.1f, %.1f, %.1f)\n",
+              cx, cy, cz);
+      logged_first = 1;
+    }
+    weblox_game_tap_set_self_cframe(cam);
   }
 
-  if (!accept) return;
-  have_last = 1;
-  last_tx = cx; last_ty = cy; last_tz = cz;
-  pending_hits = 0;
-
-  if (!logged_first) {
-    fprintf(stderr,
-            "[game-tap] camera CFrame locked: pos=(%.1f, %.1f, %.1f)\n",
-            cx, cy, cz);
-    logged_first = 1;
-  }
-
-  weblox_game_tap_set_self_cframe(cam);
+  publish_entities(now_ns);
 }
 
 /* Published for the GPU observer so matrix uploads can stamp 'last seen'

@@ -32,6 +32,7 @@
 #include "fibers.h"
 #include "webtransport.h"
 #include "ua.h"
+#include "game_tap.h"
 
 #include <limits.h>
 #include <stdatomic.h>
@@ -804,6 +805,8 @@ static u32 ring_try_put(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf,
   memcpy(dst, buf, n);
   guest_put_u32(c->ring_head, head_bytes + 1);
   if (kind == WT_RING_STREAM) wt_dump("ring", sid, buf, n);
+  /* RNA name tap: scan incoming replication for player names. */
+  if (kind == WT_RING_STREAM) weblox_game_tap_observe_rna_rx(buf, n);
   if (getenv("WC_WT_STREAM_LOG"))
     fprintf(stderr, "[wt] ring put kind=%u sid=%u idx=%u len=%u\n", kind, sid,
             idx, n);

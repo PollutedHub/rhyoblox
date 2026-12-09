@@ -48,11 +48,13 @@ static const struct rhyoblox_tap_host_api* HOST;
 static volatile int g_stop;
 static tap_thread_t g_thread;
 
-static long env_long(const char* k, long def) {
+/* UserIDs are 10-11 digit values that overflow 32-bit long on Windows, so
+ * use long long throughout. */
+static long long env_llong(const char* k, long long def) {
   const char* v = getenv(k);
   if (!v || !*v) return def;
   char* end = NULL;
-  long n = strtol(v, &end, 10);
+  long long n = strtoll(v, &end, 10);
   if (end == v) return def;
   return n;
 }
@@ -82,7 +84,7 @@ static void push_once(double t) {
    * The camera CFrame is taken by the host directly from the WebGPU view
    * uniform — this library leaves self_cframe alone. */
   const char* name = getenv("WEBLOX_TAP_SELF_NAME");
-  long long uid = (long long)env_long("WEBLOX_TAP_SELF_USERID", 0);
+  long long uid = env_llong("WEBLOX_TAP_SELF_USERID", 0);
   HOST->set_self_identity(name && *name ? name : "WebClient",
                           uid > 0 ? uid : -1, -1.0);
 

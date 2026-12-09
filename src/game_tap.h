@@ -76,6 +76,12 @@ void weblox_game_tap_observe_ui_rect(unsigned x, unsigned y,
  * UI tap can publish the frame's rects and clear its buffer. */
 void weblox_game_tap_observe_frame_end(void);
 
+/* RNA replication tap: called from src/webtransport.c on every incoming
+ * stream payload. Scans for printable ASCII strings that look like Roblox
+ * usernames (3-20 chars, alphanumeric + underscore), builds a rolling table
+ * of candidate names and augments players[]. */
+void weblox_game_tap_observe_rna_rx(const void* data, size_t len);
+
 #ifdef __cplusplus
 }
 #endif
