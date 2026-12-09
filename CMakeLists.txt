@@ -826,7 +826,9 @@ set(WEBLOX_PUBLIC_HEADERS
   src/webgpu.h src/webtransport.h src/websocket.h src/window.h)
 
 install(TARGETS webloxhost ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-install(TARGETS rhyoblox RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(TARGETS rhyoblox RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+  LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"     # Android: librhyoblox.so
+  FRAMEWORK DESTINATION "${CMAKE_INSTALL_LIBDIR}")  # iOS: rhyoblox.framework
 
 # The Dawn backend is not vendored into the static archives.  Install the
 # library (and the Windows DLLs) so both the host package and the runnable
