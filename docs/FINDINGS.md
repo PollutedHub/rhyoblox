@@ -2,6 +2,18 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Background input pipe (2026-12-09)
+
+`WEBLOX_INPUT_PIPE=1` starts `rbx-input-pipe`, a named-pipe server on
+`\\.\pipe\rhyoblox-input-<pid>` (Windows, inbound, local clients only;
+only the owner may write). Each line (`key down|up <SDL scancode>`, `mouse
+move <fx> <fy>`, `mouse down|up <button> <fx> <fy>`, `wheel <dy>`) becomes an
+SDL event pushed onto the window's queue, so it takes the same path as the
+real keyboard and mouse (`pump_sdl_events` -> `fill_keyboard`/`fill_mouse` ->
+the engine's DOM callbacks). `dispatch` has no focus check, so a window behind
+others, minimised or headless receives it. Rhyolite uses it for linked input
+and its "Test input" button. Not yet confirmed by a run.
+
 ### Memory saver, [mem] breakdown, UTF-8 arguments (2026-12-09)
 
 Runs through Rhyolite on `c90b060`/`588c8f9`: working set 1.48-1.54 GB in

@@ -8,6 +8,15 @@
 // written into guest linear memory through guest.h, and registered wasm
 // callbacks are invoked through the engine's own indirect function table (via
 // the exported table accessor in WC.h) - no hardcoded indices or addresses.
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include "host.h"
 #include "guest.h"
 #include "window.h"
@@ -1023,6 +1032,126 @@ u32 w2c_env_emscripten_get_gamepad_status(struct w2c_env* env, u32 index, u32 ou
 /* Public window API                                                          */
 /* ------------------------------------------------------------------------- */
 
+#if defined(WEBLOX_HAVE_SDL3) && defined(_WIN32)
+/* Background input (2026-12-09).  With WEBLOX_INPUT_PIPE=1 the client reads
+ * input lines from \\.\pipe\rhyoblox-input-<pid> and feeds them through the
+ * same SDL event path as the real keyboard and mouse, so a launcher (Rhyolite)
+ * can drive a WebClient that is behind other windows, minimised or headless -
+ * the engine sees exactly what it would see from the user.  The pipe takes
+ * local connections only, and only its owner (the same Windows user) may
+ * write.  One line per event:
+ *   key down|up <SDL scancode>        e.g. "key down 44" (Space)
+ *   mouse move <fx> <fy>              position as 0..1 of the window
+ *   mouse down|up <1|2|3> <fx> <fy>   left, middle, right
+ *   wheel <dy>                        +1 = one notch up */
+static SDL_Keymod g_pipe_mod;
+static float g_pipe_x, g_pipe_y;
+
+static void pipe_line(char* line) {
+  if (!g_window) return;
+  SDL_Event e;
+  SDL_zero(e);
+  const SDL_WindowID wid = SDL_GetWindowID(g_window);
+  char verb[16] = {0}, what[16] = {0};
+  float a = 0, b = 0;
+  int n = 0;
+  if (sscanf(line, "key %15s %d", verb, &n) == 2 && n > 0 && n < SDL_SCANCODE_COUNT) {
+    const bool down = !strcmp(verb, "down");
+    SDL_Keymod bit = 0;
+    switch ((SDL_Scancode)n) {
+      case SDL_SCANCODE_LSHIFT: bit = SDL_KMOD_LSHIFT; break;
+      case SDL_SCANCODE_RSHIFT: bit = SDL_KMOD_RSHIFT; break;
+      case SDL_SCANCODE_LCTRL: bit = SDL_KMOD_LCTRL; break;
+      case SDL_SCANCODE_RCTRL: bit = SDL_KMOD_RCTRL; break;
+      case SDL_SCANCODE_LALT: bit = SDL_KMOD_LALT; break;
+      case SDL_SCANCODE_RALT: bit = SDL_KMOD_RALT; break;
+      default: break;
+    }
+    if (bit) g_pipe_mod = down ? (SDL_Keymod)(g_pipe_mod | bit) : (SDL_Keymod)(g_pipe_mod & ~bit);
+    e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    e.key.timestamp = SDL_GetTicksNS();
+    e.key.windowID = wid;
+    e.key.scancode = (SDL_Scancode)n;
+    e.key.key = SDL_GetKeyFromScancode((SDL_Scancode)n, g_pipe_mod, false);
+    e.key.mod = g_pipe_mod;
+    e.key.down = down;
+    SDL_PushEvent(&e);
+    return;
+  }
+  if (sscanf(line, "mouse move %f %f", &a, &b) == 2) {
+    const float x = a * (float)g_width, y = b * (float)g_height;
+    e.type = SDL_EVENT_MOUSE_MOTION;
+    e.motion.timestamp = SDL_GetTicksNS();
+    e.motion.windowID = wid;
+    e.motion.x = x; e.motion.y = y;
+    e.motion.xrel = x - g_pipe_x; e.motion.yrel = y - g_pipe_y;
+    g_pipe_x = x; g_pipe_y = y;
+    SDL_PushEvent(&e);
+    return;
+  }
+  if (sscanf(line, "mouse %15s %d %f %f", what, &n, &a, &b) == 4 && n >= 1 && n <= 3) {
+    const bool down = !strcmp(what, "down");
+    e.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+    e.button.timestamp = SDL_GetTicksNS();
+    e.button.windowID = wid;
+    e.button.button = (Uint8)n;
+    e.button.down = down;
+    e.button.clicks = 1;
+    e.button.x = a * (float)g_width; e.button.y = b * (float)g_height;
+    g_pipe_x = e.button.x; g_pipe_y = e.button.y;
+    SDL_PushEvent(&e);
+    return;
+  }
+  if (sscanf(line, "wheel %f", &a) == 1) {
+    e.type = SDL_EVENT_MOUSE_WHEEL;
+    e.wheel.timestamp = SDL_GetTicksNS();
+    e.wheel.windowID = wid;
+    e.wheel.y = a;
+    e.wheel.mouse_x = g_pipe_x; e.wheel.mouse_y = g_pipe_y;
+    SDL_PushEvent(&e);
+    return;
+  }
+}
+
+static int SDLCALL input_pipe_main(void* arg) {
+  (void)arg;
+  char name[64];
+  snprintf(name, sizeof name, "\\\\.\\pipe\\rhyoblox-input-%lu", (unsigned long)GetCurrentProcessId());
+  fprintf(stderr, "[input] background input pipe %s\n", name);
+  for (;;) {
+    HANDLE h = CreateNamedPipeA(name, PIPE_ACCESS_INBOUND,
+                                PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                                1, 0, 4096, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+      fprintf(stderr, "[input] pipe failed (%lu)\n", (unsigned long)GetLastError());
+      return 0;
+    }
+    if (ConnectNamedPipe(h, NULL) || GetLastError() == ERROR_PIPE_CONNECTED) {
+      char buf[4096];
+      size_t used = 0;
+      DWORD got = 0;
+      while (ReadFile(h, buf + used, (DWORD)(sizeof buf - 1 - used), &got, NULL) && got) {
+        used += got;
+        buf[used] = 0;
+        char* start = buf;
+        char* nl;
+        while ((nl = strchr(start, '\n')) != NULL) {
+          *nl = 0;
+          if (nl > start && nl[-1] == '\r') nl[-1] = 0;
+          pipe_line(start);
+          start = nl + 1;
+        }
+        used = (size_t)(buf + used - start);
+        memmove(buf, start, used);
+        if (used >= sizeof buf - 1) used = 0; /* a line that long is not input */
+      }
+    }
+    DisconnectNamedPipe(h);
+    CloseHandle(h);
+  }
+}
+#endif
+
 bool weblox_window_init(int width, int height) {
   if (width > 0) g_width = width;
   if (height > 0) g_height = height;
@@ -1080,6 +1209,15 @@ bool weblox_window_init(int width, int height) {
     fprintf(stderr, "[window] SDL_CreateWindow failed: %s\n", SDL_GetError());
     return false;
   }
+#if defined(_WIN32)
+  {
+    const char* ip = getenv("WEBLOX_INPUT_PIPE");
+    if (ip && *ip == '1') {
+      SDL_Thread* t = SDL_CreateThread(input_pipe_main, "rbx-input-pipe", NULL);
+      if (t) SDL_DetachThread(t);
+    }
+  }
+#endif
   g_gl_context = SDL_GL_CreateContext(g_window);
   if (!g_gl_context || !SDL_GL_MakeCurrent(g_window, g_gl_context)) {
     fprintf(stderr, "[window] GLES context failed: %s\n", SDL_GetError());
