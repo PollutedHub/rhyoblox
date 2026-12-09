@@ -54,9 +54,17 @@ jobs:
       # the reach of a branch; Apple's ld refuses it (CMakeLists.txt, macOS).
       - name: Tools
         if: steps.pin.outputs.skip != 'true'
+        timeout-minutes: 12
+        env:
+          # run 48355492625 sat 18 min in this step: brew updating itself
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          HOMEBREW_NO_ENV_HINTS: '1'
         run: |
           set -euo pipefail
-          brew install ninja lld zstd >/dev/null 2>&1 || true
+          for f in ninja lld zstd; do
+            brew list "$f" >/dev/null 2>&1 || brew install "$f"
+          done
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
           xcodebuild -version
 
