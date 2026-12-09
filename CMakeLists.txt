@@ -463,7 +463,7 @@ set(WEBLOX_HOST_SOURCES
   "${STUBS}"
   "${YYJSON_SOURCE}"
   src/mem.c src/imports.c src/asm_const.c src/time_js.c src/ua.c
-  src/crash_report.c src/status.c
+  src/crash_report.c src/status.c src/game_tap.c
   src/misc_imports.c src/text_input.c src/websocket.c src/web_audio.c
   src/embind.c src/host_info.c src/prepare.c src/vfs.c
   ${HTTP_SOURCES} ${FIBER_SOURCES}
@@ -540,6 +540,11 @@ if(IOS)
   target_compile_definitions(webloxhost PUBLIC WEBLOX_IOS=1)
 endif()
 target_link_libraries(rhyoblox PRIVATE wc_stubs Threads::Threads)
+# game_tap.c uses dlopen for the optional tap library; Windows uses LoadLibrary.
+if(NOT WIN32 AND NOT ANDROID AND NOT IOS)
+  target_link_libraries(webloxhost PRIVATE ${CMAKE_DL_LIBS})
+  target_link_libraries(rhyoblox   PRIVATE ${CMAKE_DL_LIBS})
+endif()
 if(SDL3_FOUND)
   target_compile_definitions(webloxhost PUBLIC WEBLOX_HAVE_SDL3=1)
   target_link_libraries(webloxhost PRIVATE ${WEBLOX_SDL3_LIB})
@@ -868,4 +873,9 @@ if(NOT ANDROID AND NOT IOS)
   add_executable(guest_bounds tests/guest_bounds.c)
   target_link_libraries(guest_bounds PRIVATE webloxhost)
   add_test(NAME guest_bounds COMMAND guest_bounds)
+endif()
+
+# Optional reference tap library (OFF by default). See tap/CMakeLists.txt.
+if(NOT ANDROID AND NOT IOS)
+  add_subdirectory(tap)
 endif()
