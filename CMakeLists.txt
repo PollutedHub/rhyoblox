@@ -500,7 +500,7 @@ elseif(IOS)
     BUILD_WITH_INSTALL_NAME_DIR TRUE)
   # Dawn (static, C++) and SDL's UIKit/Metal code
   target_link_libraries(rhyoblox PRIVATE c++
-    "-framework Foundation" "-framework UIKit" "-framework Metal"
+    "-framework Foundation" "-framework CoreFoundation" "-framework UIKit" "-framework Metal"
     "-framework QuartzCore" "-framework IOSurface" "-framework CoreGraphics"
     "-framework Security")
   if(SDL3_FOUND)
