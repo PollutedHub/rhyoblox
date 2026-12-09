@@ -2,6 +2,14 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Input pipe: relative mouse movement (2026-12-09)
+
+`mouse rel <dx> <dy>` sends a motion event with `xrel/yrel` (the page's
+`movementX/Y`) and moves the pipe's pointer by the same amount; `mouse warp
+<fx> <fy>` moves the pipe's pointer without an event. Rhyolite's
+`Camera.Rotate` uses them for right-drag camera turns in pieces from the
+middle of the window. Not yet confirmed by a run.
+
 ### Gamepads use the standard layout; virtual gamepad on the input pipe (2026-12-09)
 
 `fill_gamepad` copied SDL's button and axis order straight into the page's
