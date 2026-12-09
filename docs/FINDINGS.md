@@ -2,6 +2,16 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Status: "joined" before "in-game" (2026-12-09)
+
+`EXPERIENCE JOINED` used to set the status file's state to `in-game`, about
+10 s before the page's own loading screen would go (`loading screen
+removed`), and the world kept loading for seconds after that (frames of 2-7 s
+in the tester's logs). A launcher covering the window until the game is
+playable needs the difference: the state is now `joined` at the join and
+`in-game` when the loading screen is removed. Rhyolite shows its loading
+screen over the WebClient until `in-game` and frames are flowing again.
+
 ### Input pipe: relative mouse movement (2026-12-09)
 
 `mouse rel <dx> <dy>` sends a motion event with `xrel/yrel` (the page's

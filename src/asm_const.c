@@ -199,7 +199,9 @@ static double eval_args(u32 key, const Arg* a, int n) {
       return 0.0;
     case 9099832:                                   /* onExperienceJoined */
       fprintf(stderr, "[asm] EXPERIENCE JOINED\n");
-      weblox_status_set_state("in-game");
+      /* joined the server; the world is still loading behind the page's
+       * loading screen until "loading screen removed" says in-game */
+      if (strcmp(weblox_status_state(), "in-game") != 0) weblox_status_set_state("joined");
       return 0.0;
     case 9099052:                                   /* onExperienceLeft */
       fprintf(stderr, "[asm] EXPERIENCE LEFT\n");
@@ -313,7 +315,9 @@ static double eval_args(u32 key, const Arg* a, int n) {
       return 0.0;
     case 9166949:
       fprintf(stderr, "[asm] EXPERIENCE JOINED\n");
-      weblox_status_set_state("in-game");
+      /* joined the server; the world is still loading behind the page's
+       * loading screen until "loading screen removed" says in-game */
+      if (strcmp(weblox_status_state(), "in-game") != 0) weblox_status_set_state("joined");
       return 0.0;
     case 9186568:
       /* `Gr[9186568]` is
