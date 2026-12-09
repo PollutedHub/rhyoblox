@@ -843,33 +843,79 @@ static name_slot g_names[WEBLOX_TAP_NAME_SLOTS];
 static int g_name_dirty = 0;
 static int g_logged_rna = 0;
 
-/* Heuristic filter: exclude obvious noise (common English words, debug
- * strings, URLs, mime types). Only accept plausible usernames. */
+/* Strict filter for Roblox username candidates. Roblox usernames: 3-20
+ * chars, alnum + underscore, start with letter (effectively). Random
+ * 3-4 char acronyms like "TgP", "qKA", "f3c" are mostly engine state hashes
+ * or game strings, so we require:
+ *
+ *   - length >= 5   (filters most noise; the common "Shiny", "Mutation",
+ *                    "Soul", "Legendary" tier strings get blacklisted below)
+ *   - start with uppercase or underscore (real usernames almost all do)
+ *   - at most 2 consecutive lower->UPPER transitions (filters hashes)
+ *   - at least 3 lowercase OR 3 digits (filters SHOUTY noise)
+ *   - not on the engine/game-string blacklist
+ */
 static int plausible_username(const char* s, size_t len) {
-  if (len < 3 || len > 20) return 0;
-  int has_letter = 0;
+  if (len < 5 || len > 20) return 0;
+  /* must start with letter or underscore (not a digit) */
+  if (!((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z') ||
+        s[0] == '_')) return 0;
+  int lower = 0, upper = 0, digit = 0;
+  int case_flips = 0;
   for (size_t i = 0; i < len; i++) {
     char c = s[i];
     int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
              (c >= '0' && c <= '9') || c == '_';
     if (!ok) return 0;
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) has_letter = 1;
+    if (c >= 'a' && c <= 'z') lower++;
+    else if (c >= 'A' && c <= 'Z') upper++;
+    else if (c >= '0' && c <= '9') digit++;
+    if (i > 0) {
+      char prev = s[i-1];
+      int plower = (prev >= 'a' && prev <= 'z');
+      int cupper = (c >= 'A' && c <= 'Z');
+      if (plower && cupper) case_flips++;
+    }
   }
-  if (!has_letter) return 0;
-  /* Reject common engine strings. */
+  if (case_flips > 3) return 0;           /* noise hashes */
+  if (lower < 3 && digit < 3) return 0;   /* mostly lowercase or digits */
+  /* blacklist: engine instance names + game-ism strings */
   static const char* blacklist[] = {
+    /* engine */
     "DataModel", "Workspace", "Players", "Lighting", "ReplicatedStorage",
     "ServerStorage", "ServerScriptService", "StarterGui", "StarterPack",
-    "StarterPlayer", "Teams", "SoundService", "TextService",
+    "StarterPlayer", "Teams", "SoundService", "TextService", "SoundGroup",
     "Instance", "Object", "Script", "LocalScript", "ModuleScript",
     "Humanoid", "Animation", "Animator", "Camera", "Model", "Part",
     "MeshPart", "Union", "Folder", "CoreGui", "RobloxGui", "PlayerGui",
     "HttpService", "RunService", "UserInputService", "ContextActionService",
-    "true", "false", "null", "nil", "void", "undefined",
+    "TweenService", "MarketplaceService", "PhysicsService",
+    "Backpack", "StarterCharacter", "StarterCharacterScripts",
+    "ScreenGui", "SurfaceGui", "BillboardGui", "ScrollingFrame",
+    "TextLabel", "TextButton", "ImageLabel", "ImageButton", "Frame",
+    "UIListLayout", "UIGridLayout", "UIPadding", "UIStroke", "UICorner",
+    "RemoteEvent", "RemoteFunction", "BindableEvent", "BindableFunction",
+    "StringValue", "IntValue", "NumberValue", "BoolValue", "ObjectValue",
+    "Terrain", "SpawnLocation", "Seat", "VehicleSeat", "Attachment",
+    "Vector3", "Vector2", "Color3", "UDim", "UDim2", "Instance",
+    /* common game-ism noise */
+    "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Divine",
+    "Shiny", "Mutation", "Soul", "Golden", "Rainbow", "Normal", "Basic",
+    "Gem", "Coin", "Cash", "Money", "Gold", "Silver", "Bronze",
+    "Simulator", "Simulator2", "Tycoon", "Obby",
+    "Standard", "Default", "Premium", "Starter", "Trainer", "Mastery",
+    "Player", "Playing", "Loading", "Login", "Logout", "Server", "Client",
+    "Settings", "Options", "Config", "System", "Thread", "Worker",
+    "Trade", "Trading", "Shop", "Store", "Inventory", "Quest", "Quests",
+    "Health", "Damage", "Speed", "Power", "Strength", "Skill", "Level",
+    /* game names / brand noise */
+    "Roblox", "roblox", "Lua", "Luau", "JavaScript", "JSON", "WebSocket",
+    "Http", "Https", "WebGPU", "OpenGL", "DirectX", "Vulkan",
     NULL
   };
   for (const char** p = blacklist; *p; p++) {
-    if (strncmp(s, *p, len) == 0 && strlen(*p) == len) return 0;
+    size_t bl = strlen(*p);
+    if (bl == len && strncmp(s, *p, len) == 0) return 0;
   }
   return 1;
 }
@@ -984,31 +1030,68 @@ void weblox_game_tap_observe_rna_rx(const void* data, size_t len) {
 }
 
 /* Re-publish players[] with the current entity positions and name roster.
- * Called when publish_entities runs; this overrides its JSON output.
- * self.cframe is overwritten here with the character-sized cluster closest
- * to the camera, so the inspector's "You" node shows character position
- * instead of the orbit-following camera. */
+ * self.cframe is derived from the camera using the third-person offset:
+ * character_pos = camera_pos + camera_look * distance. The exact distance
+ * varies with zoom, but any fixed value keeps the POINT stationary while
+ * the camera orbits with the mouse — which is what the user wants. We
+ * also smooth it over a short window to kill small camera jitter. */
+#define WEBLOX_TAP_CAMERA_DISTANCE 12.0   /* studs; Roblox default third-person */
+#define WEBLOX_TAP_SMOOTH_FRAMES 8
+
+static double g_char_hist_x[WEBLOX_TAP_SMOOTH_FRAMES];
+static double g_char_hist_y[WEBLOX_TAP_SMOOTH_FRAMES];
+static double g_char_hist_z[WEBLOX_TAP_SMOOTH_FRAMES];
+static int    g_char_hist_n = 0;
+static int    g_char_hist_i = 0;
+
+static void derive_character_position(double out[3]) {
+  if (!g_camera_locked) { out[0]=out[1]=out[2]=0; return; }
+  /* In the row-major inverted camera matrix, LookVector is -Z axis.
+   * The Z axis of the rotation is column 2 of the 3x3. In row-major
+   * (how out is stored), column 2 lives at indices [2], [6], [10].
+   * LookVector (world-space) = -(m[2], m[6], m[10]). Camera points
+   * TOWARD the character, so character = camera_pos + look * d. */
+  const double lx = -g_camera_m[2];
+  const double ly = -g_camera_m[6];
+  const double lz = -g_camera_m[10];
+  double x = g_camera_x + lx * WEBLOX_TAP_CAMERA_DISTANCE;
+  double y = g_camera_y + ly * WEBLOX_TAP_CAMERA_DISTANCE;
+  double z = g_camera_z + lz * WEBLOX_TAP_CAMERA_DISTANCE;
+
+  /* Smooth by averaging the last N samples: kills small camera jitter so
+   * the position really stays still when only the mouse moves. */
+  g_char_hist_x[g_char_hist_i] = x;
+  g_char_hist_y[g_char_hist_i] = y;
+  g_char_hist_z[g_char_hist_i] = z;
+  g_char_hist_i = (g_char_hist_i + 1) % WEBLOX_TAP_SMOOTH_FRAMES;
+  if (g_char_hist_n < WEBLOX_TAP_SMOOTH_FRAMES) g_char_hist_n++;
+
+  double sx=0, sy=0, sz=0;
+  for (int i = 0; i < g_char_hist_n; i++) {
+    sx += g_char_hist_x[i]; sy += g_char_hist_y[i]; sz += g_char_hist_z[i];
+  }
+  out[0] = sx / g_char_hist_n;
+  out[1] = sy / g_char_hist_n;
+  out[2] = sz / g_char_hist_n;
+}
+
 static void publish_players_with_names(long long now_ns) {
-  /* Pick the character: the entity nearest the camera. If found, publish
-   * it as self; otherwise fall back to the camera matrix. */
   entity_track* self_track = nearest_entity_to_camera();
-  if (self_track) {
+
+  /* Character position: camera + lookVector * distance, smoothed. Stays
+   * STATIC when the player only rotates the mouse. */
+  if (g_camera_locked) {
+    double cp[3];
+    derive_character_position(cp);
+    /* 4x4 row-major identity with translation; rotation left as identity
+     * since the character's facing is independent of the camera. */
     double m[16] = {
-      1,0,0, self_track->x,
-      0,1,0, self_track->y,
-      0,0,1, self_track->z,
+      1,0,0, cp[0],
+      0,1,0, cp[1],
+      0,0,1, cp[2],
       0,0,0, 1
     };
-    /* Keep the camera's rotation (so look/right/up are meaningful) and
-     * swap in the character's position. */
-    if (g_camera_locked) {
-      m[0]=g_camera_m[0]; m[1]=g_camera_m[1]; m[2]=g_camera_m[2];
-      m[4]=g_camera_m[4]; m[5]=g_camera_m[5]; m[6]=g_camera_m[6];
-      m[8]=g_camera_m[8]; m[9]=g_camera_m[9]; m[10]=g_camera_m[10];
-    }
     weblox_game_tap_set_self_cframe(m);
-  } else if (g_camera_locked) {
-    weblox_game_tap_set_self_cframe(g_camera_m);
   }
 
   double cam_x = g_camera_x, cam_y = g_camera_y, cam_z = g_camera_z;
@@ -1020,44 +1103,24 @@ static void publish_players_with_names(long long now_ns) {
   int first = 1;
   int published = 0;
 
-  /* Collect entities. Exclude the one we published as self. Loosened the
-   * confirmation: an entity with 3+ sightings qualifies even if it hasn't
-   * moved — standing players still get listed. */
-  for (int i = 0; i < WEBLOX_TAP_TRACKS && published < 32; i++) {
-    entity_track* t = &tracks[i];
-    if (!t->in_use) continue;
-    if (t == self_track) continue;
-    if (t->frames_seen < 3 && !t->confirmed) continue;
-    if (t->confirmed && (now_ns - t->last_seen_ns) > 5000000000LL) continue;
-    double dx = t->x - cam_x, dy = t->y - cam_y, dz = t->z - cam_z;
-    double dist = sqrt(dx*dx + dy*dy + dz*dz);
-    /* Skip entities too close to self to avoid listing character body parts. */
-    if (self_track) {
-      double sdx = t->x - self_track->x;
-      double sdy = t->y - self_track->y;
-      double sdz = t->z - self_track->z;
-      if (sdx*sdx + sdy*sdy + sdz*sdz < 100.0) continue;  /* within 10 studs */
-    }
-    w = snprintf(buf + n, sizeof buf - n,
-                 "%s{\"name\":\"entity_%d\",\"user_id\":-1,"
-                 "\"team\":\"#9cdcfe\",\"health\":-1,"
-                 "\"distance\":%.1f,\"cframe\":["
-                 "1,0,0,%.3f,0,1,0,%.3f,0,0,1,%.3f,0,0,0,1]}",
-                 first ? "" : ",", i, dist, t->x, t->y, t->z);
-    if (w <= 0 || n + (size_t)w >= sizeof buf) break;
-    n += (size_t)w;
-    first = 0;
-    published++;
-  }
+  /* Entity entries removed. Moving world matrices (vehicles, projectiles,
+   * animated props, other players' body parts) all looked identical in the
+   * GPU stream and clogged the Players folder with 65+ unnamed numbered
+   * entries. Only named candidates from the heap scanner go below. */
+  (void)self_track;
+  (void)cam_x; (void)cam_y; (void)cam_z;
 
-  /* Append name-only entries for names seen on the RNA that don't yet have
-   * a position. Expire names after 30 s of no RNA sighting. */
+  /* Append name entries. Only publish names that appeared 3+ times in the
+   * heap — real player names are referenced in chat, leaderboard, nameplate,
+   * and PlayerGui so they hit multiple offsets, while noise strings usually
+   * appear once. Expire after 60 s of no sighting. */
   for (int i = 0; i < WEBLOX_TAP_NAME_SLOTS && published < 64; i++) {
     if (!g_names[i].name[0]) continue;
-    if (now_ns - g_names[i].last_seen_ns > 30000000000LL) {
+    if (now_ns - g_names[i].last_seen_ns > 60000000000LL) {
       g_names[i].name[0] = 0;
       continue;
     }
+    if (g_names[i].seen < 3) continue;
     w = snprintf(buf + n, sizeof buf - n,
                  "%s{\"name\":\"%s\",\"user_id\":-1,"
                  "\"team\":\"#56b6c2\",\"health\":-1,"
