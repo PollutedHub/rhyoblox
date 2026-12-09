@@ -18,7 +18,16 @@ on:
       - 'data/**'
       - 'tools/ios/**'
       - '.github/workflows/release-ios.yml'
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      engine_opt:
+        description: 'Engine archive opt level (O3 normally; O0 for the -debug trap-trace build)'
+        required: false
+        default: 'O3'
+      engine_variant:
+        description: 'Engine asset suffix, e.g. -debug (build-engine debug=true)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -85,13 +94,17 @@ jobs:
 
       - name: Configure
         if: steps.pin.outputs.skip != 'true'
+        env:
+          ENGINE_OPT: ${{ inputs.engine_opt }}
+          ENGINE_VARIANT: ${{ inputs.engine_variant }}
         run: |
           set -euo pipefail
           command -v ld64.lld
           cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
-            -DWEBLOX_ENGINE_MODE=prebuilt -DWEBLOX_ENGINE_OPT=O3 \
+            -DWEBLOX_ENGINE_MODE=prebuilt -DWEBLOX_ENGINE_OPT="${ENGINE_OPT:-O3}" \
+            -DWEBLOX_ENGINE_VARIANT="${ENGINE_VARIANT:-}" \
             -DWEBLOX_DAWN_PREBUILT=ON -DWEBLOX_USE_SYSTEM_DEPS=OFF \
             -DWEBLOX_SDL3_CONSOLE=OFF -DWEBLOX_REQUIRE_WEBTRANSPORT=ON \
             -DOPENSSL_USE_STATIC_LIBS=ON -DOPENSSL_ROOT_DIR="$SSL" \

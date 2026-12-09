@@ -23,7 +23,7 @@ on:
         default: false
         type: boolean
       debug:
-        description: 'Build a Linux bundle that logs generated-C lines on wasm traps'
+        description: 'Build a Linux or iOS bundle that logs generated-C lines on wasm traps (-debug asset)'
         required: false
         default: false
         type: boolean
@@ -138,7 +138,7 @@ jobs:
           WC0: ${{ inputs.wc0_opt }}
           PLATFORMS: ${{ inputs.platforms }}
           # Trap tracing is a Linux diagnostic; every other leg builds normally.
-          DEBUG: ${{ inputs.debug && matrix.platform == 'linux-x64' }}
+          DEBUG: ${{ inputs.debug && (matrix.platform == 'linux-x64' || matrix.platform == 'ios-arm64') }}
           FORCE: ${{ inputs.force }}
           PUBLISH: ${{ inputs.publish }}
         run: |
@@ -382,7 +382,7 @@ jobs:
           OPT: ${{ inputs.opt }}
           WC0: ${{ inputs.wc0_opt }}
           PLATFORM: ${{ matrix.platform }}
-          DEBUG: ${{ inputs.debug && matrix.platform == 'linux-x64' }}
+          DEBUG: ${{ inputs.debug && (matrix.platform == 'linux-x64' || matrix.platform == 'ios-arm64') }}
         run: |
           set -euo pipefail
           root=$PWD
