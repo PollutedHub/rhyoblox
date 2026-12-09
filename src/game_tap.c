@@ -366,12 +366,38 @@ void weblox_game_tap_set_error(const char* message) {
 
 /* ---------- the writer ---------- */
 
+#if defined(_WIN32)
+static void log_oserr(const char* what, const char* arg) {
+  fprintf(stderr, "[game-tap] %s(%s) failed: GetLastError=%lu\n",
+          what, arg, (unsigned long)GetLastError());
+}
+#else
+static void log_oserr(const char* what, const char* arg) {
+  fprintf(stderr, "[game-tap] %s(%s) failed: errno=%d (%s)\n",
+          what, arg, errno, strerror(errno));
+}
+#endif
+
+/* Diagnostics: silent on the happy path once a first write succeeds, and
+ * logs the first failure of each kind so the log says exactly what broke. */
+static int g_logged_ok = 0;
+static int g_logged_fopen = 0;
+static int g_logged_fflush = 0;
+static int g_logged_rename = 0;
+
 static void write_sidecar(long long now_ns) {
   if (!G.path[0]) return;
   char tmp[1200];
-  if (snprintf(tmp, sizeof tmp, "%s.tmp", G.path) >= (int)sizeof tmp) return;
+  if (snprintf(tmp, sizeof tmp, "%s.tmp", G.path) >= (int)sizeof tmp) {
+    fprintf(stderr, "[game-tap] write skipped: path too long (%zu)\n",
+            strlen(G.path));
+    return;
+  }
   FILE* f = fopen(tmp, "wb");
-  if (!f) return;
+  if (!f) {
+    if (!g_logged_fopen) { log_oserr("fopen", tmp); g_logged_fopen = 1; }
+    return;
+  }
 
   const double ts = (double)now_ns / 1e9;
   fprintf(f, "{\"ts\":%.3f,\"pid\":%ld,\"state\":", ts, weblox_getpid());
@@ -430,7 +456,20 @@ static void write_sidecar(long long now_ns) {
   fputs("}\n", f);
   const int ok = fflush(f) == 0;
   fclose(f);
-  if (!ok || replace_file(tmp, G.path) != 0) remove(tmp);
+  if (!ok) {
+    if (!g_logged_fflush) { log_oserr("fflush", tmp); g_logged_fflush = 1; }
+    remove(tmp);
+    return;
+  }
+  if (replace_file(tmp, G.path) != 0) {
+    if (!g_logged_rename) { log_oserr("rename", G.path); g_logged_rename = 1; }
+    remove(tmp);
+    return;
+  }
+  if (!g_logged_ok) {
+    fprintf(stderr, "[game-tap] first sidecar write ok: %s\n", G.path);
+    g_logged_ok = 1;
+  }
 }
 
 void weblox_game_tap_tick(long long now_ns) {
