@@ -38,7 +38,7 @@ on:
         default: ''
         type: string
       platforms:
-        description: 'Comma-separated subset of linux-x64,linux-arm64,macos-arm64,macos-x64,windows-x64,windows-arm64,android-arm64; all by default'
+        description: 'Comma-separated subset of linux-x64,linux-arm64,macos-arm64,macos-x64,windows-x64,windows-arm64,android-arm64,ios-arm64; all by default'
         required: false
         default: 'all'
         type: string
@@ -51,7 +51,7 @@ permissions:
 # sole pending run even with cancel-in-progress:false (O2 run 47602999903 was
 # cancelled by the six-leg matrix dispatch on 2026-12-06).
 concurrency:
-  group: build-engine-${{ inputs.publish }}
+  group: build-engine-${{ inputs.publish }}-${{ inputs.platforms }}
   cancel-in-progress: false
 
 jobs:
@@ -87,6 +87,11 @@ jobs:
           # archive into librhyoblox.so, which the app loads with System.load.
           - os: ubuntu-24.04
             platform: android-arm64
+          # iPhones: Homebrew clang with the Xcode iPhoneOS SDK as sysroot.
+          # The objects are linked into rhyoblox.framework (a dylib), so the
+          # same -fPIC as Android.
+          - os: macos-15
+            platform: ios-arm64
     defaults:
       run:
         shell: bash
@@ -142,6 +147,7 @@ jobs:
               windows|windows-x64) echo windows-x64 ;;
               windows-arm64)    echo windows-arm64 ;;
               android|android-arm64) echo android-arm64 ;;
+              ios|ios-arm64)    echo ios-arm64 ;;
               *)                 echo "$1" ;;
             esac
           }
@@ -428,6 +434,7 @@ jobs:
           case "$PLATFORM" in
             windows-arm64) target_flags="--target=aarch64-pc-windows-msvc" ;;
             android-arm64) target_flags="--target=aarch64-linux-android29 -fPIC" ;;
+            ios-arm64) target_flags="--target=arm64-apple-ios15.0 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) -fPIC" ;;
           esac
           flags="-w -Wno-incompatible-pointer-types $extra $target_flags -fno-stack-protector -pipe -ivfsoverlay $overlay \
             -I$gen -I$root/deps/wabt -I$simde"
@@ -514,7 +521,7 @@ jobs:
           mkdir -p "$out"
           ar_tool=${AR:-$(command -v llvm-ar || command -v ar)}
           case "$PLATFORM" in
-            linux-x64|linux-arm64|macos-arm64|macos-x64|android-arm64) lib="$out/libwebloxengine.a" ;;
+            linux-x64|linux-arm64|macos-arm64|macos-x64|android-arm64|ios-arm64) lib="$out/libwebloxengine.a" ;;
             windows-x64|windows-arm64)                   lib="$out/webloxengine.lib" ;;
             *) echo "unsupported platform: $PLATFORM" >&2; exit 1 ;;
           esac
@@ -535,7 +542,7 @@ jobs:
           set -euo pipefail
           cd "$PWD/build-ci/out"
           case "$PLATFORM" in
-            linux-x64|linux-arm64|macos-arm64|macos-x64|android-arm64) lib=libwebloxengine.a ;;
+            linux-x64|linux-arm64|macos-arm64|macos-x64|android-arm64|ios-arm64) lib=libwebloxengine.a ;;
             windows-x64|windows-arm64)                   lib=webloxengine.lib ;;
           esac
           mkdir -p stage/lib stage/include
