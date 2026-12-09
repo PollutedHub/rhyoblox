@@ -37,6 +37,12 @@ on:
         required: false
         default: ''
         type: string
+      runner:
+        description: 'github = GitHub-hosted; self = the android-arm64 leg on the self-hosted runner labelled rhyoblox-build (WSL Ubuntu on the owner''s PC)'
+        required: false
+        default: 'github'
+        type: choice
+        options: [github, self]
       platforms:
         description: 'Comma-separated subset of linux-x64,linux-arm64,macos-arm64,macos-x64,windows-x64,windows-arm64,android-arm64,ios-arm64; all by default'
         required: false
@@ -51,7 +57,7 @@ permissions:
 # sole pending run even with cancel-in-progress:false (O2 run 47602999903 was
 # cancelled by the six-leg matrix dispatch on 2026-12-06).
 concurrency:
-  group: build-engine-${{ inputs.publish }}-${{ inputs.platforms }}
+  group: build-engine-${{ inputs.publish }}-${{ inputs.platforms }}-${{ inputs.runner }}
   cancel-in-progress: false
 
 jobs:
@@ -64,7 +70,9 @@ jobs:
 
   build:
     needs: generate_c
-    runs-on: ${{ matrix.os }}
+    # android-arm64 can run on the owner's PC (runner=self): GitHub's 16 GB
+    # runners ran out of memory on the arm64 O3 compile (FINDINGS, Android)
+    runs-on: ${{ (matrix.platform == 'android-arm64' && inputs.runner == 'self') && fromJSON('["self-hosted","rhyoblox-build"]') || matrix.os }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
@@ -237,6 +245,14 @@ jobs:
             cc=$llvm_prefix/bin/clang
           elif [ "$PLATFORM" = android-arm64 ]; then
             ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+            if [ -z "$ndk" ]; then
+              # a self-hosted runner has no NDK of its own: r27c, kept between runs
+              ndk="$HOME/android-ndk-r27c"
+              if [ ! -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+                curl -fsSL --retry 5 -o "$HOME/ndk.zip" https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+                (cd "$HOME" && unzip -q -o ndk.zip && rm -f ndk.zip)
+              fi
+            fi
             bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
             [ -x "$bin/clang" ] || { echo "Android NDK clang not found under '$ndk'" >&2; exit 1; }
             echo "CC=$bin/clang" >> "$GITHUB_ENV"
@@ -276,7 +292,7 @@ jobs:
           zstd --version
 
       - name: Swap (Android)
-        if: steps.asset.outputs.skip != 'true' && matrix.platform == 'android-arm64'
+        if: steps.asset.outputs.skip != 'true' && matrix.platform == 'android-arm64' && inputs.runner != 'self'
         run: |
           sudo fallocate -l 16G /mnt/weblox.swap && sudo chmod 600 /mnt/weblox.swap \
             && sudo mkswap /mnt/weblox.swap >/dev/null && sudo swapon /mnt/weblox.swap || true
@@ -458,7 +474,14 @@ jobs:
           # NDK clang at O3 needs more memory per generated TU than the system
           # clang: four at once took the 16 GB runner down (run 48283114939,
           # "runner has received a shutdown signal" 46 min in)
-          if [ "$PLATFORM" = android-arm64 ] && [ "$jobs" -gt 2 ]; then jobs=2; fi
+          if [ "$PLATFORM" = android-arm64 ]; then
+            if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ]; then
+              # one generated TU per ~6 GB of memory
+              mem_gb=$(awk '/MemTotal/ {print int($2/1048576)}' /proc/meminfo)
+              cap=$(( mem_gb / 6 )); [ "$cap" -ge 1 ] || cap=1
+              [ "$jobs" -gt "$cap" ] && jobs=$cap
+            elif [ "$jobs" -gt 2 ]; then jobs=2; fi
+          fi
           echo "compiling with $jobs parallel jobs"
 
           # Per-TU timing answers "which translation unit is the floor" after a
