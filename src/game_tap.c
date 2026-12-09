@@ -473,11 +473,46 @@ static void write_sidecar(long long now_ns) {
 }
 
 void weblox_game_tap_tick(long long now_ns) {
-  if (!G.initialised || !G.path[0]) return;
+  static int logged_entered = 0;
+  static int logged_skipped_init = 0;
+  static int logged_skipped_path = 0;
+  static int logged_skipped_time = 0;
+  static int logged_writing = 0;
+  if (!logged_entered) {
+    fprintf(stderr,
+            "[game-tap] tick: first entry now_ns=%lld initialised=%d path_len=%zu\n",
+            now_ns, G.initialised, strlen(G.path));
+    logged_entered = 1;
+  }
+  if (!G.initialised) {
+    if (!logged_skipped_init) {
+      fprintf(stderr, "[game-tap] tick: skipped (initialised=0)\n");
+      logged_skipped_init = 1;
+    }
+    return;
+  }
+  if (!G.path[0]) {
+    if (!logged_skipped_path) {
+      fprintf(stderr, "[game-tap] tick: skipped (path empty)\n");
+      logged_skipped_path = 1;
+    }
+    return;
+  }
   mu_lock(&G.mu);
   if (now_ns - G.last_write_ns < WEBLOX_TAP_WRITE_INTERVAL_NS) {
+    if (!logged_skipped_time) {
+      fprintf(stderr,
+              "[game-tap] tick: skipped (too soon, delta=%lld ns, now=%lld last=%lld interval=%lld)\n",
+              now_ns - G.last_write_ns, now_ns, G.last_write_ns,
+              (long long)WEBLOX_TAP_WRITE_INTERVAL_NS);
+      logged_skipped_time = 1;
+    }
     mu_unlock(&G.mu);
     return;
+  }
+  if (!logged_writing) {
+    fprintf(stderr, "[game-tap] tick: calling write_sidecar for the first time\n");
+    logged_writing = 1;
   }
   /* promote flagged setters' freshness to the real timestamp */
   if (G.self_cframe_ns == 1)   G.self_cframe_ns = now_ns;
