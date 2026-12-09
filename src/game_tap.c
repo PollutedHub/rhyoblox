@@ -638,7 +638,29 @@ static entity_track* find_track(double x, double y, double z,
 }
 
 static long long g_last_publish_ns = 0;
+static int    g_camera_locked = 0;
+static double g_camera_x = 0, g_camera_y = 0, g_camera_z = 0;
+static double g_camera_m[16];
 static void publish_players_with_names(long long now_ns);  /* forward */
+
+/* Find the tracked entity nearest to the camera. That cluster is almost
+ * always the local character — character body parts are what the camera is
+ * looking at from a few studs away. Returns NULL if nothing close. */
+static entity_track* nearest_entity_to_camera(void) {
+  if (!g_camera_locked) return NULL;
+  entity_track* best = NULL;
+  double best_d2 = 400.0;  /* within 20 studs of camera */
+  for (int i = 0; i < WEBLOX_TAP_TRACKS; i++) {
+    entity_track* t = &tracks[i];
+    if (!t->in_use) continue;
+    double dx = t->x - g_camera_x;
+    double dy = t->y - g_camera_y;
+    double dz = t->z - g_camera_z;
+    double d2 = dx*dx + dy*dy + dz*dz;
+    if (d2 < best_d2) { best_d2 = d2; best = t; }
+  }
+  return best;
+}
 
 /* Called at frame boundary to publish the moving entities as players[]. */
 static void publish_entities(long long now_ns) {
@@ -962,17 +984,34 @@ void weblox_game_tap_observe_rna_rx(const void* data, size_t len) {
 }
 
 /* Re-publish players[] with the current entity positions and name roster.
- * Called when publish_entities runs; this overrides its JSON output. */
+ * Called when publish_entities runs; this overrides its JSON output.
+ * self.cframe is overwritten here with the character-sized cluster closest
+ * to the camera, so the inspector's "You" node shows character position
+ * instead of the orbit-following camera. */
 static void publish_players_with_names(long long now_ns) {
-  /* Compose entities first (same as before) */
-  double cam_x = 0, cam_y = 0, cam_z = 0;
-  mu_lock(&G.mu);
-  if (G.self_cframe_set) {
-    cam_x = G.self_cframe[3];
-    cam_y = G.self_cframe[7];
-    cam_z = G.self_cframe[11];
+  /* Pick the character: the entity nearest the camera. If found, publish
+   * it as self; otherwise fall back to the camera matrix. */
+  entity_track* self_track = nearest_entity_to_camera();
+  if (self_track) {
+    double m[16] = {
+      1,0,0, self_track->x,
+      0,1,0, self_track->y,
+      0,0,1, self_track->z,
+      0,0,0, 1
+    };
+    /* Keep the camera's rotation (so look/right/up are meaningful) and
+     * swap in the character's position. */
+    if (g_camera_locked) {
+      m[0]=g_camera_m[0]; m[1]=g_camera_m[1]; m[2]=g_camera_m[2];
+      m[4]=g_camera_m[4]; m[5]=g_camera_m[5]; m[6]=g_camera_m[6];
+      m[8]=g_camera_m[8]; m[9]=g_camera_m[9]; m[10]=g_camera_m[10];
+    }
+    weblox_game_tap_set_self_cframe(m);
+  } else if (g_camera_locked) {
+    weblox_game_tap_set_self_cframe(g_camera_m);
   }
-  mu_unlock(&G.mu);
+
+  double cam_x = g_camera_x, cam_y = g_camera_y, cam_z = g_camera_z;
 
   char buf[WEBLOX_TAP_PLAYERS_MAX];
   size_t n = 0;
@@ -981,13 +1020,24 @@ static void publish_players_with_names(long long now_ns) {
   int first = 1;
   int published = 0;
 
-  /* Collect confirmed entities */
+  /* Collect entities. Exclude the one we published as self. Loosened the
+   * confirmation: an entity with 3+ sightings qualifies even if it hasn't
+   * moved — standing players still get listed. */
   for (int i = 0; i < WEBLOX_TAP_TRACKS && published < 32; i++) {
     entity_track* t = &tracks[i];
-    if (!t->in_use || !t->confirmed) continue;
-    if (now_ns - t->last_moved_ns > 3000000000LL) continue;
+    if (!t->in_use) continue;
+    if (t == self_track) continue;
+    if (t->frames_seen < 3 && !t->confirmed) continue;
+    if (t->confirmed && (now_ns - t->last_seen_ns) > 5000000000LL) continue;
     double dx = t->x - cam_x, dy = t->y - cam_y, dz = t->z - cam_z;
     double dist = sqrt(dx*dx + dy*dy + dz*dz);
+    /* Skip entities too close to self to avoid listing character body parts. */
+    if (self_track) {
+      double sdx = t->x - self_track->x;
+      double sdy = t->y - self_track->y;
+      double sdz = t->z - self_track->z;
+      if (sdx*sdx + sdy*sdy + sdz*sdz < 100.0) continue;  /* within 10 studs */
+    }
     w = snprintf(buf + n, sizeof buf - n,
                  "%s{\"name\":\"entity_%d\",\"user_id\":-1,"
                  "\"team\":\"#9cdcfe\",\"health\":-1,"
@@ -1126,7 +1176,14 @@ void weblox_game_tap_observe_gpu_upload(unsigned offset, const void* data,
               cx, cy, cz);
       logged_first = 1;
     }
-    weblox_game_tap_set_self_cframe(cam);
+    /* Don't publish the camera as self: in third-person the camera orbits
+     * the character when the player moves the mouse. We want the actual
+     * character CFrame, which we derive below from the entity closest to
+     * the camera that persistently tracks it. Stash the camera in statics
+     * so publish_entities can read it. */
+    g_camera_locked = 1;
+    g_camera_x = cx; g_camera_y = cy; g_camera_z = cz;
+    for (int i = 0; i < 16; i++) g_camera_m[i] = cam[i];
   }
 
   publish_entities(now_ns);
