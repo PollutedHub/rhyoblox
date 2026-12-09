@@ -38,8 +38,16 @@
 #define FIBER_LIMIT 1024
 // WebClient's Lua startup recurses far deeper than a normal wasm module.
 // These are virtual reservations; physical pages are committed on demand.
+#if defined(__ANDROID__) || defined(WEBLOX_IOS)
+// Phones have a small address space: on an iPhone the 4 GiB guest
+// reservation leaves roughly 1-2 GiB, and 128 MiB per fibre ran out after a
+// handful, so the job-pool threads trapped at start-up and no frame was drawn.
+#define GUEST_STACK_SIZE (8u * 1024u * 1024u)
+#define ROOT_STACK_SIZE (16u * 1024u * 1024u)
+#else
 #define GUEST_STACK_SIZE (128u * 1024u * 1024u)
 #define ROOT_STACK_SIZE (64u * 1024u * 1024u)
+#endif
 
 typedef enum {
   FSTATE_FREE = 0,
@@ -603,6 +611,8 @@ void* weblox_run_on_root(w2c_WebClient* inst, void (*fn)(void*), void* arg) {
   mco_desc desc = mco_desc_init(root_body, ROOT_STACK_SIZE);
   desc.user_data = root;
   if (mco_create(&root->co, &desc) != MCO_SUCCESS) {
+    fprintf(stderr, "[fib] root stack allocation failed (%u MiB)\n",
+            ROOT_STACK_SIZE >> 20);
     unlink_fiber(root);
     free(root);
     return NULL;
@@ -660,6 +670,8 @@ u32 w2c_env_0x5F_asyncjs_0x5Fcreate_suspended_fiber_js(
   mco_desc desc = mco_desc_init(guest_body, GUEST_STACK_SIZE);
   desc.user_data = fiber;
   if (mco_create(&fiber->co, &desc) != MCO_SUCCESS) {
+    fprintf(stderr, "[fib] fibre stack allocation failed (%u MiB)\n",
+            GUEST_STACK_SIZE >> 20);
     unlink_fiber(fiber);
     free(fiber);
     wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
