@@ -392,8 +392,12 @@ jobs:
             asset=$(grep '^SIMDE_ASSET=' "$root/deps/pins.env" | cut -d= -f2) \
               || { echo "SIMDE_ASSET missing" >&2; exit 1; }
             echo "SIMDE asset: $tag/$asset"
+            # this repo's Release first; a fork's Release may only hold what its
+            # own runs published, so fall back to upstream's copy (same hash check)
             gh release download "$tag" --repo "${{ github.repository }}" \
               --dir "$root/build-ci" --pattern "$asset" --clobber \
+              || curl -fsSL --retry 5 -o "$root/build-ci/$asset" \
+                   "https://github.com/kingdudely/Weblox/releases/download/$tag/$asset" \
               || { echo "SIMDE download failed" >&2; exit 1; }
             mv "$root/build-ci/$asset" "$root/build-ci/simde.tar.gz" \
               || { echo "SIMDE rename failed" >&2; exit 1; }

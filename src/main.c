@@ -24,6 +24,15 @@
 #include "http.h"
 #endif
 
+#if defined(__ANDROID__) && defined(WEBLOX_HAVE_SDL3)
+/* SDL's Android activity loads librhyoblox.so and calls SDL_main on its own
+ * thread; this header renames main() below to it. */
+#include <SDL3/SDL_main.h>
+#endif
+#if defined(__ANDROID__)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -783,6 +792,23 @@ int main(int argc, char** argv) {
       }
     }
   }
+
+#if defined(__ANDROID__)
+  /* There is no CA bundle file on Android; the system store is an
+   * OpenSSL-style hashed directory, which OpenSSL (WebTransport) reads
+   * through SSL_CERT_DIR.  curl is built with the same path. */
+  if (!getenv("SSL_CERT_DIR")) set_env("SSL_CERT_DIR", "/system/etc/security/cacerts");
+  /* An app process starts in "/", which it cannot write; the cache and asset
+   * paths (WC_ROOT ".", data/...) are relative, so move to the app's folder. */
+  {
+    const char* wd = getenv("WEBLOX_WORKDIR");
+    if (wd && *wd) {
+      mkdir(wd, 0700);
+      if (chdir(wd) != 0) fprintf(stderr, "[host] chdir %s failed: %s\n", wd, strerror(errno));
+    }
+  }
+  fprintf(stderr, "[host] android build\n");
+#endif
 
   cli_options opt;
   memset(&opt, 0, sizeof opt);

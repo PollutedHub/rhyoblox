@@ -3,9 +3,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#if defined(__ANDROID__)
+/* Chrome on Android with the reduced UA ("Android 10; K" is what Chrome
+ * sends for every phone); WasmPlayer.js keys its mobile path off "Android". */
+#define WEBLOX_DEFAULT_UA                                                    \
+  "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) " \
+  "Chrome/158.0.0.0 Mobile Safari/537.36"
+#else
 #define WEBLOX_DEFAULT_UA                                                    \
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "  \
   "Chrome/158.0.0.0 Safari/537.36"
+#endif
 
 #define WEBLOX_DEFAULT_RBX_UA "Roblox/Web"
 

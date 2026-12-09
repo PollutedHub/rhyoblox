@@ -1,0 +1,146 @@
+name: release-android
+
+# The Android host: librhyoblox.so (host + engine), libSDL3.so and Dawn's
+# libwebgpu_dawn.so for arm64-v8a phones, plus the asset list.  The Rhyolite
+# Android app downloads rhyoblox-android-arm64.zip from the `android-latest`
+# release (its own tag: release-windows deletes and recreates `latest` on
+# every build) and loads the libraries into its WebClient activity.
+#
+# Cross-compiled on x64 Linux with the runner's NDK.  OpenSSL is built static
+# by tools/android/build-openssl.sh (curl and ngtcp2's QUIC TLS backend).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'deps/**'
+      - 'data/**'
+      - 'tools/android/**'
+      - '.github/workflows/release-android.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-android
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      # Until the first android-arm64 engine archive is pinned there is nothing
+      # to link; say so instead of failing every push.
+      - name: Check engine pin
+        id: pin
+        run: |
+          set -euo pipefail
+          val=$(grep '^ENGINE_ANDROID_ARM64_STATIC_O3_SHA256=' deps/pins.env | cut -d= -f2 || true)
+          if [ -z "$val" ]; then
+            echo "::notice::No android-arm64 engine pinned yet (build-engine platforms=android-arm64); nothing to build"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Engine pin: $val"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Tools
+        if: steps.pin.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build zstd
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          [ -f "$ndk/build/cmake/android.toolchain.cmake" ] \
+            || { echo "Android NDK not found ('$ndk')" >&2; exit 1; }
+          echo "NDK=$ndk" >> "$GITHUB_ENV"
+          echo "NDK: $ndk ($(grep Pkg.Revision "$ndk/source.properties" | cut -d= -f2 | tr -d ' '))"
+
+      - name: Restore OpenSSL
+        if: steps.pin.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/openssl/openssl-android-arm64
+          key: openssl-android-arm64-${{ hashFiles('tools/android/build-openssl.sh') }}-${{ hashFiles('deps/pins.env') }}
+
+      - name: OpenSSL
+        if: steps.pin.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          prefix=$(tools/android/build-openssl.sh "$NDK" "$RUNNER_TEMP/openssl" | tail -1)
+          ls -l "$prefix/lib"
+          echo "SSL=$prefix" >> "$GITHUB_ENV"
+
+      - name: Configure
+        if: steps.pin.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+            -DWEBLOX_ENGINE_MODE=prebuilt -DWEBLOX_ENGINE_OPT=O3 \
+            -DWEBLOX_DAWN_PREBUILT=ON -DWEBLOX_USE_SYSTEM_DEPS=OFF \
+            -DWEBLOX_SDL3_CONSOLE=OFF -DWEBLOX_REQUIRE_WEBTRANSPORT=ON \
+            -DOPENSSL_USE_STATIC_LIBS=ON -DOPENSSL_ROOT_DIR="$SSL" \
+            -DOPENSSL_INCLUDE_DIR="$SSL/include" \
+            -DOPENSSL_CRYPTO_LIBRARY="$SSL/lib/libcrypto.a" \
+            -DOPENSSL_SSL_LIBRARY="$SSL/lib/libssl.a"
+
+      - name: Build
+        if: steps.pin.outputs.skip != 'true'
+        run: cmake --build build --target rhyoblox
+
+      - name: Package
+        if: steps.pin.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          strip="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          readelf="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          out=dist/rhyoblox-android-arm64
+          mkdir -p "$out/lib" "$out/data"
+          so=$(find build -maxdepth 2 -name librhyoblox.so | head -1)
+          sdl=$(find build -name libSDL3.so | head -1)
+          dawn=$(find build/assets -path '*android-arm64*' -name libwebgpu_dawn.so | head -1)
+          for f in "$so" "$sdl" "$dawn"; do [ -f "$f" ] || { echo "missing library" >&2; exit 1; }; done
+          cp "$so" "$sdl" "$dawn" "$out/lib/"
+          # the symbol tables of ~100k generated functions are most of the
+          # file; the dynamic table (SDL_main, the JNI entry points) stays
+          "$strip" --strip-unneeded "$out"/lib/*.so
+          "$readelf" --dyn-syms "$out/lib/librhyoblox.so" | grep -q ' SDL_main$' \
+            || { echo "librhyoblox.so does not export SDL_main" >&2; exit 1; }
+          "$readelf" -d "$out/lib/librhyoblox.so" | grep NEEDED
+          cp data/meta.json "$out/data/meta.json"
+          printf '%s\n' "$GITHUB_SHA" > "$out/build-id.txt"
+          printf '%s\n' "$GITHUB_SHA" > dist/build-id.txt
+          (cd dist && zip -q -r -9 rhyoblox-android-arm64.zip rhyoblox-android-arm64)
+          ls -lh "$out/lib" dist/rhyoblox-android-arm64.zip
+
+      - name: Publish android-latest
+        if: steps.pin.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG=android-latest
+          notes=$(mktemp)
+          {
+            echo "Auto-built from \`main\` @ \`${GITHUB_SHA:0:12}\`: the WebClient for Android phones (arm64)."
+            echo ""
+            echo "Not installed by hand: the Rhyolite Android app downloads \`rhyoblox-android-arm64.zip\`"
+            echo "from here (WebClient > Install) and checks \`build-id.txt\` for updates."
+          } > "$notes"
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
+          git push origin :refs/tags/"$TAG" 2>/dev/null || true
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "rhyoblox (Android arm64)" --notes-file "$notes" --prerelease \
+            dist/build-id.txt dist/rhyoblox-android-arm64.zip

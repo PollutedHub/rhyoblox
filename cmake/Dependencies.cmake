@@ -107,12 +107,28 @@ function(weblox_build_static_lib name source extra_args archive_names out_var)
     list(GET ARGN 0 _only_target)
     set(_target_args --target "${_only_target}")
   endif()
+  # A nested configure is its own project: an Android build has to hand it
+  # the NDK toolchain, or zlib/nghttp3/ngtcp2 come out for the build machine.
+  set(_cross_args "")
+  if(ANDROID)
+    list(APPEND _cross_args
+      "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
+      "-DANDROID_ABI=${ANDROID_ABI}" "-DANDROID_PLATFORM=${ANDROID_PLATFORM}"
+      "-DCMAKE_POSITION_INDEPENDENT_CODE=ON")
+    if(OPENSSL_INCLUDE_DIR)
+      list(APPEND _cross_args
+        "-DOPENSSL_INCLUDE_DIR=${OPENSSL_INCLUDE_DIR}"
+        "-DOPENSSL_CRYPTO_LIBRARY=${OPENSSL_CRYPTO_LIBRARY}"
+        "-DOPENSSL_SSL_LIBRARY=${OPENSSL_SSL_LIBRARY}"
+        "-DOPENSSL_USE_STATIC_LIBS=ON")
+    endif()
+  endif()
   if(source)
     set(_build "${WEBLOX_ASSET_DIR}/${name}-build")
     execute_process(
       COMMAND "${CMAKE_COMMAND}" -S "${source}" -B "${_build}"
         -G "${CMAKE_GENERATOR}" -DCMAKE_BUILD_TYPE=Release
-        -DBUILD_TESTING=OFF ${extra_args}
+        -DBUILD_TESTING=OFF ${_cross_args} ${extra_args}
       RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
     if(NOT _rc EQUAL 0)
       message(STATUS "${name} configure failed (rc=${_rc}); staying on no-op path")
@@ -177,6 +193,13 @@ else()
   elseif(APPLE)
     set(CURL_USE_SECTRANSP ON CACHE BOOL "" FORCE)
     set(CURL_USE_OPENSSL OFF CACHE BOOL "" FORCE)
+  elseif(ANDROID)
+    # OpenSSL (the static build the Android workflow makes) and the system
+    # CA store, an OpenSSL hashed directory; there is no bundle file.
+    set(CURL_USE_OPENSSL ON CACHE BOOL "" FORCE)
+    set(CURL_CA_PATH "/system/etc/security/cacerts" CACHE STRING "" FORCE)
+    set(CURL_CA_BUNDLE "none" CACHE STRING "" FORCE)
+    set(CURL_CA_FALLBACK OFF CACHE BOOL "" FORCE)
   endif()
   # zlib: required.  A curl without it fails every gzip-encoded response with
   # error 61, which is how contentdelivery.roblox.com serves asset bodies
@@ -230,8 +253,15 @@ if(SDL3_FOUND)
   set(WEBLOX_SDL3_LIB SDL3::SDL3)
 else()
   message(STATUS "SDL3 not found; building pinned SDL ${PIN_SDL3_VERSION}")
-  set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-  set(SDL_STATIC ON CACHE BOOL "" FORCE)
+  if(ANDROID)
+    # libSDL3.so: SDL's Java activity calls into it by JNI name
+    # (Java_org_libsdl_app_*), which a static link would drop as unused.
+    set(SDL_SHARED ON CACHE BOOL "" FORCE)
+    set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+  else()
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+  endif()
   # CI smoke runners lack X11/Wayland dev headers and do not open a window;
   # the bundle build installs those headers and sets WEBLOX_SDL3_CONSOLE=OFF.
   set(SDL_UNIX_CONSOLE_BUILD ${WEBLOX_SDL3_CONSOLE} CACHE BOOL "" FORCE)
@@ -243,7 +273,9 @@ else()
     "${PIN_SDL3_SHA256}" sdl3_source)
   FetchContent_Declare(sdl3 SOURCE_DIR "${sdl3_source}" DOWNLOAD_COMMAND "" UPDATE_COMMAND "")
   FetchContent_MakeAvailable(sdl3)
-  if(TARGET SDL3::SDL3-static)
+  if(ANDROID AND TARGET SDL3::SDL3-shared)
+    set(WEBLOX_SDL3_LIB SDL3::SDL3-shared)
+  elseif(TARGET SDL3::SDL3-static)
     set(WEBLOX_SDL3_LIB SDL3::SDL3-static)
   else()
     set(WEBLOX_SDL3_LIB SDL3::SDL3)
@@ -277,7 +309,10 @@ if(WEBLOX_DAWN_SOURCE AND NOT WEBLOX_DAWN_INCLUDE_DIR)
 endif()
 
 if(WEBLOX_DAWN_PREBUILT AND NOT WEBLOX_DAWN_INCLUDE_DIR AND NOT WEBLOX_DAWN_LIBRARY)
-  if(WIN32)
+  if(ANDROID)
+    set(_dawn_target android-arm64)
+    set(_dawn_sha "${PIN_NATIVE_DAWN_ANDROID_ARM64_SHA256}")
+  elseif(WIN32)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
       set(_dawn_target win32-arm64)
       set(_dawn_sha "${PIN_NATIVE_DAWN_WIN32_ARM64_SHA256}")
@@ -332,8 +367,10 @@ if(WEBLOX_DAWN_PREBUILT AND NOT WEBLOX_DAWN_INCLUDE_DIR AND NOT WEBLOX_DAWN_LIBR
 endif()
 
 if(WEBLOX_DAWN_INCLUDE_DIR)
+  # NO_CMAKE_FIND_ROOT_PATH: a cross toolchain (the Android NDK) re-roots
+  # every search into its sysroot, where this downloaded tree is not.
   find_path(WEBLOX_WEBGPU_HEADER webgpu/webgpu.h
-    PATHS "${WEBLOX_DAWN_INCLUDE_DIR}" NO_DEFAULT_PATH)
+    PATHS "${WEBLOX_DAWN_INCLUDE_DIR}" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
 else()
   find_path(WEBLOX_WEBGPU_HEADER webgpu/webgpu.h)
 endif()
@@ -367,6 +404,9 @@ if(WEBLOX_HAVE_DAWN AND WEBLOX_DAWN_SURFACE)
     #if defined(_WIN32)
       WGPUSurfaceSourceWindowsHWND s;
       s.chain.sType = WGPUSType_SurfaceSourceWindowsHWND;
+    #elif defined(__ANDROID__)
+      WGPUSurfaceSourceAndroidNativeWindow s;
+      s.chain.sType = WGPUSType_SurfaceSourceAndroidNativeWindow;
     #elif defined(__APPLE__)
       WGPUSurfaceSourceMetalLayer s;
       s.chain.sType = WGPUSType_SurfaceSourceMetalLayer;
@@ -449,6 +489,10 @@ weblox_optional_source_dir(ngtcp2
   "https://github.com/ngtcp2/ngtcp2/archive/refs/tags/v${PIN_NGTCP2_VERSION}.tar.gz"
   "${PIN_NGTCP2_SHA256}" ngtcp2_source)
 find_package(OpenSSL QUIET)
+if(ANDROID AND OPENSSL_FOUND)
+  # libssl/libcrypto are static archives here; the QUIC API needs 3.5
+  message(STATUS "OpenSSL for Android: ${OPENSSL_VERSION} ${OPENSSL_SSL_LIBRARY}")
+endif()
 if(OPENSSL_FOUND)
   set(_ngtcp2_tls_args
     "-DENABLE_OPENSSL=ON;-DENABLE_GNUTLS=OFF;-DENABLE_BORINGSSL=OFF;-DENABLE_PICOTLS=OFF;-DENABLE_WOLFSSL=OFF")

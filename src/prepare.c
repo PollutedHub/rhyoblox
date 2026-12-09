@@ -68,8 +68,13 @@ static char* fetch_live_settings(void) {
     fprintf(stderr, "[prep] WC_SETTINGS_NO_FETCH: using minimal settings stub\n");
     return NULL;
   }
+  /* WasmPlayer.js asks for the Android set when the page runs on Android */
   static const char url[] =
+#if defined(__ANDROID__)
+    "https://clientsettingscdn.roblox.com/v2/settings/application/AndroidWebClientApp";
+#else
     "https://clientsettingscdn.roblox.com/v2/settings/application/WebClientApp";
+#endif
   /* Live blob is ~1.45 MB; allow up to 8 MB for future growth */
   enum { SETTINGS_MAX = 8 * 1024 * 1024 };
   char* buf = NULL;
@@ -520,7 +525,12 @@ int weblox_prepare(w2c_WebClient* inst) {
   }
 
   if (!no_bind || !*no_bind) {
+#if defined(__ANDROID__)
+    /* WasmPlayer.js: set_pretend_platform(isAndroid ? "mobile" : "desktop") */
+    failures += !call(inst, "set_pretend_platform", weblox_arg_string("mobile"));
+#else
     failures += !call(inst, "set_pretend_platform", weblox_arg_string("desktop"));
+#endif
     failures += !call(inst, "set_roblox_base_url",
                       weblox_arg_string("https://www.roblox.com/"));
     failures += !call(inst, "set_channel", weblox_arg_string(""));

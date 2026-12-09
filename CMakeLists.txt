@@ -28,7 +28,14 @@ endif()
 # client version by upstream Weblox and are NOT re-hosted by this fork; only the
 # built rhyoblox host binary is released here.  Override
 # WEBLOX_ASSET_REPO if you mirror the engine assets yourself.
-set(WEBLOX_ASSET_REPO "kingdudely/Weblox"
+# Android engine archives are built and published by this fork
+# (build-engine.yml platforms=android-arm64); upstream has none.
+if(ANDROID)
+  set(_weblox_asset_repo "PollutedHub/rhyoblox")
+else()
+  set(_weblox_asset_repo "kingdudely/Weblox")
+endif()
+set(WEBLOX_ASSET_REPO "${_weblox_asset_repo}"
     CACHE STRING "GitHub repo that hosts the per-client-version engine assets")
 set(WEBLOX_RELEASE_BASE
   "https://github.com/${WEBLOX_ASSET_REPO}/releases/download/${PIN_WASM_VERSION}")
@@ -62,7 +69,15 @@ set_property(CACHE WEBLOX_ENGINE_LINKAGE PROPERTY STRINGS static shared)
 # pkg-config file and meta.json; the engine assets use the same names.  The
 # architecture comes from CMAKE_SYSTEM_PROCESSOR so a native arm64 or Intel-Mac
 # runner produces its own bundle instead of being mislabelled as the default.
-if(WIN32)
+if(ANDROID)
+  # Phones: the NDK toolchain (CMAKE_TOOLCHAIN_FILE, ANDROID_ABI=arm64-v8a).
+  # The host is a shared library the app's activity loads, not an executable.
+  if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
+    message(FATAL_ERROR "Android builds are arm64-v8a only (got ${ANDROID_ABI})")
+  endif()
+  set(WEBLOX_PLATFORM android-arm64)
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+elseif(WIN32)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)")
     set(WEBLOX_PLATFORM windows-arm64)
   else()
@@ -103,6 +118,8 @@ if(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
     set(_engine_pin WINDOWS)
   elseif(WEBLOX_PLATFORM STREQUAL "windows-arm64")
     set(_engine_pin WINDOWS_ARM64)
+  elseif(WEBLOX_PLATFORM STREQUAL "android-arm64")
+    set(_engine_pin ANDROID_ARM64)
   else()
     message(FATAL_ERROR "unknown WEBLOX_PLATFORM ${WEBLOX_PLATFORM}")
   endif()
@@ -456,7 +473,18 @@ target_compile_definitions(webloxhost PRIVATE
   "WEBLOX_SOURCE_DIR=\"${CMAKE_CURRENT_LIST_DIR}\""
   "WEBLOX_ASSET_VERSION=\"${PIN_WASM_VERSION}\"")
 
-add_executable(rhyoblox src/main.c)
+if(ANDROID)
+  # librhyoblox.so: SDL's Android activity loads it and calls SDL_main (main.c
+  # includes SDL_main.h there).  16 KB page alignment for Android 15 phones.
+  add_library(rhyoblox SHARED src/main.c)
+  target_link_options(rhyoblox PRIVATE "-Wl,-z,max-page-size=16384")
+  target_link_libraries(rhyoblox PRIVATE android log dl)
+  if(SDL3_FOUND)
+    target_link_libraries(rhyoblox PRIVATE ${WEBLOX_SDL3_LIB})
+  endif()
+else()
+  add_executable(rhyoblox src/main.c)
+endif()
 # Windows: embed the app icon.  Only when an RC compiler is available, so a
 # toolchain without one still builds (just without the icon).
 if(WIN32)
@@ -798,6 +826,8 @@ add_test(NAME smoke COMMAND rhyoblox --self-test)
 
 # First unit test: the bounds rules every guest access goes through.  It links
 # the host archive because guest_ptr() reads g_mem through mem.c.
-add_executable(guest_bounds tests/guest_bounds.c)
-target_link_libraries(guest_bounds PRIVATE webloxhost)
-add_test(NAME guest_bounds COMMAND guest_bounds)
+if(NOT ANDROID)
+  add_executable(guest_bounds tests/guest_bounds.c)
+  target_link_libraries(guest_bounds PRIVATE webloxhost)
+  add_test(NAME guest_bounds COMMAND guest_bounds)
+endif()
