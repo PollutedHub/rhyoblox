@@ -22,6 +22,7 @@
  */
 #include "rhyoblox_tap_api.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +57,25 @@ static long env_long(const char* k, long def) {
   return n;
 }
 
+/* Render a 4x4 identity + translation (row-major) into buf.
+ * buf must be at least 16 doubles. */
+static void mk_cframe(double buf[16], double x, double y, double z) {
+  for (int i = 0; i < 16; i++) buf[i] = 0;
+  buf[0] = buf[5] = buf[10] = buf[15] = 1.0;
+  buf[3] = x; buf[7] = y; buf[11] = z;
+}
+
+/* Append a JSON-encoded double to a growing string buffer. */
+static int js_append(char* out, size_t cap, size_t* n, const char* fmt, ...) {
+  if (*n >= cap) return 0;
+  va_list ap; va_start(ap, fmt);
+  int w = vsnprintf(out + *n, cap - *n, fmt, ap);
+  va_end(ap);
+  if (w < 0 || (size_t)w >= cap - *n) return 0;
+  *n += (size_t)w;
+  return 1;
+}
+
 static void push_once(double t) {
   /* self identity from env, defaults otherwise */
   const char* name = getenv("WEBLOX_TAP_SELF_NAME");
@@ -63,17 +83,64 @@ static void push_once(double t) {
   HOST->set_self_identity(name && *name ? name : "WebClient",
                           uid > 0 ? uid : -1, 100.0);
 
-  /* a drifting identity CFrame so the panel has life in it */
-  double m[16] = {
-    1, 0, 0, 0,
-    0, 1, 0, 0,
-    0, 0, 1, 0,
-    0, 0, 0, 1,
-  };
-  m[3]  = 10.0 + 5.0 * (double)((int)(t * 1.0) % 20);  /* x */
-  m[7]  = 5.0;                                          /* y */
-  m[11] = -20.0 + 5.0 * (double)((int)(t * 0.5) % 20); /* z */
+  /* self: drifting identity CFrame so the panel has life in it */
+  double m[16];
+  mk_cframe(m,
+            10.0 + 5.0 * (double)((int)(t * 1.0) % 20),
+            5.0,
+            -20.0 + 5.0 * (double)((int)(t * 0.5) % 20));
   HOST->set_self_cframe(m);
+
+  /* players: three demo players so the tree shows the shape. Replace with
+   * real engine-decoded data in a per-version derived tap. */
+  {
+    char buf[4096];
+    size_t n = 0;
+    js_append(buf, sizeof buf, &n, "[");
+    const char* names[]  = { "PlayerOne", "PlayerTwo", "PlayerThree" };
+    const long  ids[]    = { 1001001,     2002002,     3003003      };
+    const char* teams[]  = { "#ff5a5a",   "#5a9fff",   "#8a8a8a"    };
+    const double hp[]    = { 100.0, 85.0, 50.0 };
+    for (int i = 0; i < 3; i++) {
+      double px = 20.0 + 10.0 * (double)((int)(t + i * 3) % 16);
+      double py = 5.0;
+      double pz = -30.0 + 10.0 * (double)((int)(t * 0.7 + i * 2) % 16);
+      double dist = (px - m[3]) * (px - m[3]) + (pz - m[11]) * (pz - m[11]);
+      double pm[16]; mk_cframe(pm, px, py, pz);
+      js_append(buf, sizeof buf, &n,
+          "%s{\"name\":\"%s\",\"user_id\":%ld,\"team\":\"%s\","
+          "\"health\":%.1f,\"distance\":%.1f,\"cframe\":[",
+          i ? "," : "", names[i], ids[i], teams[i], hp[i],
+          /* fake sqrt */ dist > 0 ? dist / 50.0 : 0.0);
+      for (int k = 0; k < 16; k++)
+        js_append(buf, sizeof buf, &n, "%s%.3f", k ? "," : "", pm[k]);
+      js_append(buf, sizeof buf, &n, "]}");
+    }
+    js_append(buf, sizeof buf, &n, "]");
+    HOST->set_players_json(buf, n);
+  }
+
+  /* uis: three demo ScreenGui children */
+  {
+    char buf[2048];
+    size_t n = 0;
+    js_append(buf, sizeof buf, &n, "[");
+    struct { const char* name; const char* cls; int x, y, w, h; const char* text; int visible; } uis[] = {
+      { "PlayerList", "Frame",     1400, 20,  200, 500, "",                      1 },
+      { "Chat",       "Frame",     20,   20,  480, 220, "",                      1 },
+      { "Dev tools",  "ScreenGui", 20,   700, 300, 40,  "FPS: 55  ping: 42ms",   (int)t % 10 < 5 },
+    };
+    for (int i = 0; i < 3; i++) {
+      js_append(buf, sizeof buf, &n,
+          "%s{\"name\":\"%s\",\"class\":\"%s\",\"visible\":%s,"
+          "\"abs_x\":%d,\"abs_y\":%d,\"abs_w\":%d,\"abs_h\":%d,\"text\":\"%s\"}",
+          i ? "," : "", uis[i].name, uis[i].cls,
+          uis[i].visible ? "true" : "false",
+          uis[i].x, uis[i].y, uis[i].w, uis[i].h, uis[i].text);
+    }
+    js_append(buf, sizeof buf, &n, "]");
+    HOST->set_uis_json(buf, n);
+  }
 }
 
 #if defined(_WIN32)
