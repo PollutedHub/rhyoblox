@@ -107,6 +107,12 @@ jobs:
           # the symbol table of the generated functions is most of the file;
           # exported symbols (rhyoblox_ios_run) stay
           xcrun strip -x "$out/rhyoblox.framework/rhyoblox"
+          # what an embedded framework's Info.plist needs for install and signing
+          pl="$out/rhyoblox.framework/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :MinimumOSVersion string 15.0" "$pl" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string FMWK" "$pl" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleSupportedPlatforms array" -c "Add :CFBundleSupportedPlatforms:0 string iPhoneOS" "$pl" 2>/dev/null || true
+          plutil -p "$pl"
           nm -gU "$out/rhyoblox.framework/rhyoblox" | grep -q ' _rhyoblox_ios_run$' \
             || { echo "rhyoblox.framework does not export rhyoblox_ios_run" >&2; exit 1; }
           otool -L "$out/rhyoblox.framework/rhyoblox" | head -30
