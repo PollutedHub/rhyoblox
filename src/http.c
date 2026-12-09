@@ -629,7 +629,15 @@ static void* http_io_main_posix(void* arg) {
 }
 static int http_io_start_thread(void) {
   pthread_t thread;
-  if (pthread_create(&thread, NULL, http_io_main_posix, NULL) != 0) return 0;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+#if defined(WEBLOX_MOBILE)
+  /* phones' default thread stacks are 512 KiB (iOS) / 1 MiB (Android) */
+  pthread_attr_setstacksize(&attr, 16u * 1024u * 1024u);
+#endif
+  const int rc = pthread_create(&thread, &attr, http_io_main_posix, NULL);
+  pthread_attr_destroy(&attr);
+  if (rc != 0) return 0;
   pthread_detach(thread);
   return 1;
 }

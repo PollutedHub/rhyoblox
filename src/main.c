@@ -34,6 +34,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#if defined(WEBLOX_MOBILE) && defined(WEBLOX_HAVE_SDL3)
+#include <SDL3/SDL.h>
+#endif
 #if defined(WEBLOX_IOS)
 #include <sys/mman.h>
 #include <pthread.h>
@@ -842,9 +845,27 @@ static char** utf8_argv(int* argc, char** argv) {
  * are environment variables set by the app before the call. */
 #define main rhyoblox_main
 int rhyoblox_main(int argc, char** argv);
+/* iOS gives the main thread a 1 MiB stack (desktops: 8 MiB).  The engine's
+ * startup ran out of it on the first iPhone runs ("call stack exhausted" on
+ * the main thread in the O0 build, 2026-12-09), so the whole host runs on a
+ * 128 MiB coroutine stack: still the main thread, as UIKit and SDL require,
+ * with a desktop-sized stack.  Untouched stack pages cost nothing. */
+#include "minicoro.h"
+static int g_ios_argc, g_ios_ret;
+static char** g_ios_argv;
+static void ios_main_body(mco_coro* co) {
+  (void)co;
+  g_ios_ret = rhyoblox_main(g_ios_argc, g_ios_argv);
+}
 __attribute__((visibility("default"))) int rhyoblox_ios_run(int argc, char** argv) {
   SDL_SetMainReady();
-  return rhyoblox_main(argc, argv);
+  g_ios_argc = argc;
+  g_ios_argv = argv;
+  mco_desc desc = mco_desc_init(ios_main_body, 128u * 1024u * 1024u);
+  mco_coro* co = NULL;
+  if (mco_create(&co, &desc) != MCO_SUCCESS) return rhyoblox_main(argc, argv);
+  mco_resume(co);
+  return g_ios_ret;
 }
 #endif
 
@@ -874,6 +895,13 @@ int main(int argc, char** argv) {
    * through SSL_CERT_DIR.  curl is built with the same path. */
   if (!getenv("SSL_CERT_DIR")) set_env("SSL_CERT_DIR", "/system/etc/security/cacerts");
   fprintf(stderr, "[host] android build\n");
+#endif
+#if defined(WEBLOX_MOBILE) && defined(WEBLOX_HAVE_SDL3)
+  /* Phones give a new thread 512 KiB (iOS) or 1 MiB (Android) of stack;
+   * desktops give 8 MiB, which is what the engine's threads were measured
+   * with.  The iPhone's worker threads died at start-up ("unreachable",
+   * 2026-12-09).  Every SDL_CreateThread gets 16 MiB. */
+  SDL_SetHint(SDL_HINT_THREAD_STACK_SIZE, "16777216");
 #endif
 #if defined(WEBLOX_MOBILE)
   /* An app process starts in "/", which it cannot write; the cache and asset
