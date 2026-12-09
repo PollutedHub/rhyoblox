@@ -24,9 +24,14 @@
 
 #include <errno.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Forward-declared to avoid pulling in WC.h (generated-only header). */
+void*    weblox_mem_base(void);
+uint64_t weblox_mem_size(void);
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -521,9 +526,7 @@ static void write_sidecar(long long now_ns, const tap_snapshot* s) {
  */
 
 static int is_view_matrix(const float m[16]) {
-  /* bottom row [0,0,0,1] in column-major (last element of each column).
-   * Loose thresholds because the engine's view matrix can carry small FP
-   * drift from projection pre-multiplication. */
+  /* bottom row [0,0,0,1] in column-major (last element of each column). */
   if (fabsf(m[3])  > 0.01f) return 0;
   if (fabsf(m[7])  > 0.01f) return 0;
   if (fabsf(m[11]) > 0.01f) return 0;
@@ -535,6 +538,19 @@ static int is_view_matrix(const float m[16]) {
   if (fabsf(l0 - 1.0f) > 0.05f) return 0;
   if (fabsf(l1 - 1.0f) > 0.05f) return 0;
   if (fabsf(l2 - 1.0f) > 0.05f) return 0;
+  /* REJECT the identity matrix: position = (0,0,0) AND rotation = I.
+   * The engine uploads identities for UI pass transforms, texture samplers
+   * and init placeholders. They pass every orthonormality check but aren't
+   * the camera. If pos~=0 AND the 3x3 is near I, skip. */
+  const int near_zero_pos =
+      fabsf(m[12]) < 0.01f && fabsf(m[13]) < 0.01f && fabsf(m[14]) < 0.01f;
+  const int near_identity_rot =
+      fabsf(m[0]  - 1.0f) < 0.01f && fabsf(m[5]  - 1.0f) < 0.01f &&
+      fabsf(m[10] - 1.0f) < 0.01f &&
+      fabsf(m[1])  < 0.01f && fabsf(m[2])  < 0.01f &&
+      fabsf(m[4])  < 0.01f && fabsf(m[6])  < 0.01f &&
+      fabsf(m[8])  < 0.01f && fabsf(m[9])  < 0.01f;
+  if (near_zero_pos && near_identity_rot) return 0;
   return 1;
 }
 
@@ -868,6 +884,49 @@ static void record_name(const char* s, size_t len, long long now_ns) {
   g_name_dirty = 1;
 }
 
+/* Chunked wasm memory scanner. Walks the full engine linear memory in
+ * 256 KiB windows at ~10 Hz. Finds printable ASCII usernames the same way
+ * the RNA tap does, so names that were interned or compressed in the
+ * replication stream still turn up once they hit the engine's heap. */
+#define WEBLOX_TAP_MEM_CHUNK (256 * 1024)
+static uint64_t g_mem_cursor = 0;
+static int      g_logged_mem = 0;
+
+static void scan_memory_window(long long now_ns) {
+  const unsigned char* base = (const unsigned char*)weblox_mem_base();
+  uint64_t size = weblox_mem_size();
+  if (!base || size < 1024) return;
+  if (g_mem_cursor >= size) g_mem_cursor = 0;
+  uint64_t end = g_mem_cursor + WEBLOX_TAP_MEM_CHUNK;
+  if (end > size) end = size;
+  const unsigned char* p = base + g_mem_cursor;
+  uint64_t n = end - g_mem_cursor;
+
+  uint64_t i = 0;
+  int found = 0;
+  while (i < n) {
+    while (i < n && !((p[i] >= 'a' && p[i] <= 'z') ||
+                      (p[i] >= 'A' && p[i] <= 'Z'))) i++;
+    uint64_t start = i;
+    while (i < n && ((p[i] >= 'a' && p[i] <= 'z') ||
+                     (p[i] >= 'A' && p[i] <= 'Z') ||
+                     (p[i] >= '0' && p[i] <= '9') ||
+                     p[i] == '_')) i++;
+    size_t run_len = (size_t)(i - start);
+    if (plausible_username((const char*)(p + start), run_len)) {
+      record_name((const char*)(p + start), run_len, now_ns);
+      found++;
+    }
+  }
+  g_mem_cursor = end;
+
+  if (!g_logged_mem && found > 0) {
+    fprintf(stderr,
+            "[game-tap] memory scan: candidates found in heap window\n");
+    g_logged_mem = 1;
+  }
+}
+
 void weblox_game_tap_observe_rna_rx(const void* data, size_t len) {
   if (!G.initialised || !data || len == 0) return;
   extern long long weblox_game_tap_last_tick_ns;
@@ -1079,6 +1138,8 @@ long long weblox_game_tap_last_tick_ns = 0;
 
 void weblox_game_tap_tick(long long now_ns) {
   weblox_game_tap_last_tick_ns = now_ns;
+  /* Walk a 256 KiB window of wasm memory for username strings per tick. */
+  scan_memory_window(now_ns);
   static int logged_first_tick = 0;
   static int logged_skipped_init = 0;
   static int logged_skipped_path = 0;
