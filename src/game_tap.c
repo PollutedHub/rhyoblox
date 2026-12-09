@@ -555,12 +555,169 @@ static void invert_view_matrix(const float V[16], double out[16]) {
   out[12] = 0.0; out[13] = 0.0; out[14] = 0.0; out[15] = 1.0;
 }
 
+/* ---------- entity tracker ----------
+ *
+ * Every orthonormal 4x4 matrix the engine uploads to the GPU belongs to
+ * something in the world: the camera, a character body part, or a static
+ * world part. We can't tell which from the matrix alone, but we can
+ * distinguish MOVING entities (characters) from STATIC ones (world) by
+ * comparing a translation across frames.
+ *
+ * Buckets: a fixed-size table indexed by position-rounded-to-8-studs. Each
+ * bucket counts how many frames it's been seen, and how many times its
+ * position changed meaningfully. After a window, buckets with high
+ * movement counts are published as players[] entries. The camera itself is
+ * filtered out by the view-matrix path above.
+ */
+#define WEBLOX_TAP_TRACKS         256
+#define WEBLOX_TAP_TRACK_WINDOW_NS 500000000LL  /* 500 ms */
+
+typedef struct {
+  double x, y, z;          /* current position */
+  double prev_x, prev_y, prev_z;
+  int    frames_seen;
+  int    frames_moving;
+  long long last_seen_ns;
+  int    in_use;
+} entity_track;
+
+static entity_track tracks[WEBLOX_TAP_TRACKS];
+
+/* Find or allocate a track within 8 studs of the given position. */
+static entity_track* find_track(double x, double y, double z,
+                                long long now_ns) {
+  int oldest_slot = 0;
+  long long oldest_ns = tracks[0].last_seen_ns;
+  for (int i = 0; i < WEBLOX_TAP_TRACKS; i++) {
+    if (!tracks[i].in_use) {
+      tracks[i].in_use = 1;
+      tracks[i].x = tracks[i].prev_x = x;
+      tracks[i].y = tracks[i].prev_y = y;
+      tracks[i].z = tracks[i].prev_z = z;
+      tracks[i].frames_seen = 1;
+      tracks[i].frames_moving = 0;
+      tracks[i].last_seen_ns = now_ns;
+      return &tracks[i];
+    }
+    double dx = tracks[i].x - x, dy = tracks[i].y - y, dz = tracks[i].z - z;
+    if (dx*dx + dy*dy + dz*dz < 64.0) return &tracks[i];
+    if (tracks[i].last_seen_ns < oldest_ns) {
+      oldest_ns = tracks[i].last_seen_ns;
+      oldest_slot = i;
+    }
+  }
+  /* Full: evict the stalest one. */
+  entity_track* t = &tracks[oldest_slot];
+  t->x = t->prev_x = x;
+  t->y = t->prev_y = y;
+  t->z = t->prev_z = z;
+  t->frames_seen = 1;
+  t->frames_moving = 0;
+  t->last_seen_ns = now_ns;
+  return t;
+}
+
+static long long g_last_publish_ns = 0;
+
+/* Called at frame boundary to publish the moving entities as players[]. */
+static void publish_entities(long long now_ns) {
+  if (now_ns - g_last_publish_ns < WEBLOX_TAP_TRACK_WINDOW_NS) return;
+  g_last_publish_ns = now_ns;
+
+  /* Grab camera position for distance calc */
+  double cam_x = 0, cam_y = 0, cam_z = 0;
+  mu_lock(&G.mu);
+  if (G.self_cframe_set) {
+    cam_x = G.self_cframe[3];
+    cam_y = G.self_cframe[7];
+    cam_z = G.self_cframe[11];
+  }
+  mu_unlock(&G.mu);
+
+  /* Collect moving entities (frames_moving / frames_seen > 50%, seen >= 3) */
+  char buf[WEBLOX_TAP_PLAYERS_MAX];
+  size_t n = 0;
+  int w = snprintf(buf + n, sizeof buf - n, "[");
+  if (w > 0) n += (size_t)w;
+  int first = 1;
+  int published = 0;
+
+  for (int i = 0; i < WEBLOX_TAP_TRACKS && published < 32; i++) {
+    entity_track* t = &tracks[i];
+    if (!t->in_use) continue;
+    if (now_ns - t->last_seen_ns > WEBLOX_TAP_TRACK_WINDOW_NS * 2) {
+      t->in_use = 0;
+      continue;
+    }
+    if (t->frames_seen < 3) continue;
+    if (t->frames_moving * 2 < t->frames_seen) continue;  /* < 50% moving */
+
+    double dx = t->x - cam_x, dy = t->y - cam_y, dz = t->z - cam_z;
+    double dist = sqrt(dx*dx + dy*dy + dz*dz);
+
+    w = snprintf(buf + n, sizeof buf - n,
+                 "%s{\"name\":\"entity_%d\",\"user_id\":-1,"
+                 "\"team\":\"#9cdcfe\",\"health\":-1,"
+                 "\"distance\":%.1f,\"cframe\":["
+                 "1,0,0,%.3f,0,1,0,%.3f,0,0,1,%.3f,0,0,0,1]}",
+                 first ? "" : ",", i, dist, t->x, t->y, t->z);
+    if (w <= 0 || n + (size_t)w >= sizeof buf) break;
+    n += (size_t)w;
+    first = 0;
+    published++;
+
+    /* Reset the frame counters for next window. */
+    t->frames_seen = 0;
+    t->frames_moving = 0;
+  }
+
+  w = snprintf(buf + n, sizeof buf - n, "]");
+  if (w > 0) n += (size_t)w;
+
+  static int logged_entities = 0;
+  if (!logged_entities && published > 0) {
+    fprintf(stderr, "[game-tap] entities: tracked %d moving world entities\n",
+            published);
+    logged_entities = 1;
+  }
+  weblox_game_tap_set_players_json(buf, n);
+}
+
+/* Observe any orthonormal matrix in the stream as a potential entity. */
+static void observe_entity_matrix(const float m[16], long long now_ns) {
+  double x = (double)m[12], y = (double)m[13], z = (double)m[14];
+  /* Skip impossible positions */
+  if (fabs(x) > 50000 || fabs(y) > 50000 || fabs(z) > 50000) return;
+
+  entity_track* t = find_track(x, y, z, now_ns);
+  t->frames_seen++;
+  t->last_seen_ns = now_ns;
+  double dx = x - t->prev_x, dy = y - t->prev_y, dz = z - t->prev_z;
+  if (dx*dx + dy*dy + dz*dz > 0.01) {  /* > 0.1 stud of movement */
+    t->frames_moving++;
+  }
+  t->prev_x = t->x;
+  t->prev_y = t->y;
+  t->prev_z = t->z;
+  t->x = x; t->y = y; t->z = z;
+}
+
 void weblox_game_tap_observe_gpu_upload(unsigned offset, const void* data,
                                         size_t len) {
   if (!G.initialised) return;
   if (offset != 0 || len < 64 || !data) return;
   const float* m = (const float*)data;
   if (!is_view_matrix(m)) return;
+
+  /* now_ns rough stamp from the write - use CLOCK_MONOTONIC equivalent.
+   * We don't have access to now_ns() from main.c cheaply here, so use a
+   * steady-counter: last tick's value sampled when tick runs. */
+  extern long long weblox_game_tap_last_tick_ns;
+  long long now_ns = weblox_game_tap_last_tick_ns;
+  if (now_ns == 0) now_ns = 1;  /* first upload before first tick */
+
+  observe_entity_matrix(m, now_ns);
+  publish_entities(now_ns);
 
   /* Candidate filtering: a view matrix is uploaded many times a frame per
    * pipeline, and model matrices also pass is_view_matrix. The view matrix
@@ -623,7 +780,12 @@ void weblox_game_tap_observe_gpu_upload(unsigned offset, const void* data,
   weblox_game_tap_set_self_cframe(cam);
 }
 
+/* Published for the GPU observer so matrix uploads can stamp 'last seen'
+ * without reaching back into main.c's monotonic clock. */
+long long weblox_game_tap_last_tick_ns = 0;
+
 void weblox_game_tap_tick(long long now_ns) {
+  weblox_game_tap_last_tick_ns = now_ns;
   static int logged_first_tick = 0;
   static int logged_skipped_init = 0;
   static int logged_skipped_path = 0;
