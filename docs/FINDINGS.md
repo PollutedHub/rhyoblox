@@ -2,6 +2,32 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Game-state tap (2026-12-09)
+
+Added `src/game_tap.{c,h}` and the `--game-tap-file PATH` CLI flag
+(`WEBLOX_GAME_TAP_FILE` env; defaults to `<status>.game.json` when
+`--status-file` is set). The host now writes a sidecar JSON object at 10 Hz
+with `{ts, pid, state, tap{loaded,source,error}, self{name,user_id,health,
+cframe[16],stale}, players[...], uis[...]}`. The writer is atomic
+(`PATH.tmp` + rename) and owns three buffers behind one mutex; `players`
+and `uis` are pre-serialized JSON arrays which the host inlines verbatim
+(caps 256 KiB / 128 KiB). The sidecar is Rhyolite's inspector-panel feed.
+
+Values come from an optional `rhyoblox_tap.dll` / `librhyoblox_tap.so` /
+`librhyoblox_tap.dylib` loaded next to the host executable (override via
+`WEBLOX_GAME_TAP_LIB`). The ABI is one call, `rhyoblox_tap_init(const
+struct rhyoblox_tap_host_api* api)`, passing six thread-safe setters; see
+`tap/rhyoblox_tap_api.h` and [`docs/GAME-TAP.md`](GAME-TAP.md). The
+reference tap in `tap/rhyoblox_tap.c` (opt-in build:
+`-DWEBLOX_BUILD_TAP_DLL=ON`) fills `self` with a drifting identity CFrame
+so the end-to-end path can be exercised without engine reversing. A real
+tap hooks the engine's per-frame view-matrix upload (`glUniformMatrix4fv`
+/ `wgpuQueueWriteBuffer`) for `self.cframe` and decodes the WebTransport
+RNA replication streams for `players[]`; neither is stable across engine
+builds and both must be re-verified on every `deps/pins.env` move.
+
+
+
 ### iPhone (iOS arm64) build (2026-12-09)
 
 Shape: `rhyoblox.framework` (host + engine + SDL3 static + Dawn static +

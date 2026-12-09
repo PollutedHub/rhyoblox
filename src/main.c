@@ -7,6 +7,7 @@
 #include "wasm-rt-impl.h"
 #include "crash_report.h"
 #include "status.h"
+#include "game_tap.h"
 #include "prepare.h"
 #include "window.h"
 #include "gl.h"
@@ -407,6 +408,11 @@ static void print_usage(const char* program) {
       "  --mute                no audio\n"
       "  --title TEXT          window title, e.g. the account name\n"
       "  --status-file PATH    rewrite PATH with a JSON status every 2 s\n"
+      "  --game-tap-file PATH  rewrite PATH with a JSON snapshot of live\n"
+      "                        game state (self CFrame, players, UIs) at\n"
+      "                        10 Hz for an inspector panel. Defaults to\n"
+      "                        <status-file>.game.json when --status-file\n"
+      "                        is set and this is not.\n"
       "  --exit-on-leave       close when the game leaves (Leave Game)\n"
       "  --self-test           instantiate the engine, check that the asset\n"
       "                        list is findable, print SMOKE_OK and exit\n"
@@ -547,7 +553,8 @@ static int parse_args(int argc, char** argv, cli_options* opt) {
     /* Flags with a value; each only sets the variable the host reads. */
     if (!strcmp(name, "--job-id") || !strcmp(name, "--window-size") ||
         !strcmp(name, "--fps-cap") || !strcmp(name, "--background-fps") ||
-        !strcmp(name, "--title") || !strcmp(name, "--status-file")) {
+        !strcmp(name, "--title") || !strcmp(name, "--status-file") ||
+        !strcmp(name, "--game-tap-file")) {
       if (!value) {
         if (i + 1 >= argc) {
           fprintf(stderr, "%s needs a value\n", name);
@@ -593,12 +600,18 @@ static int parse_args(int argc, char** argv, cli_options* opt) {
           return WEBLOX_EXIT_USAGE;
         }
         env = "WEBLOX_TITLE";
-      } else {
+      } else if (!strcmp(name, "--status-file")) {
         if (!*value || strlen(value) > 900) {
           fprintf(stderr, "invalid --status-file\n");
           return WEBLOX_EXIT_USAGE;
         }
         env = "WEBLOX_STATUS_FILE";
+      } else {
+        if (!*value || strlen(value) > 900) {
+          fprintf(stderr, "invalid --game-tap-file\n");
+          return WEBLOX_EXIT_USAGE;
+        }
+        env = "WEBLOX_GAME_TAP_FILE";
       }
       if (!set_env(env, value)) {
         fprintf(stderr, "could not apply %s\n", name);
@@ -905,6 +918,9 @@ int main(int argc, char** argv) {
 
   printf("CPP_BEGIN\n");
   wasm_rt_init();
+  /* Game-state sidecar: must come up before the engine does so the tap
+   * library gets its setters wired for the first frame's uniforms. */
+  if (!opt.self_test && !opt.input_test) weblox_game_tap_init();
   printf("RT_INIT\n");
   allocate_memory();
   printf("MEM=%llu\n", (unsigned long long)g_mem.size);
@@ -1132,6 +1148,8 @@ int main(int argc, char** argv) {
         status_write_now(p_start, t_loop, cap, headless_run);
         next_status = p_start + 2000000000LL;
       }
+      /* game-state sidecar: 10 Hz, self-paced inside the tap writer. */
+      weblox_game_tap_tick(p_start);
     }
     if (webgpu_device_lost()) {
       /* Nothing can be drawn again on this device; end so a launcher can
@@ -1315,6 +1333,7 @@ int main(int argc, char** argv) {
     memset(&last, 0, sizeof last);
     weblox_status_write(&last);
   }
+  weblox_game_tap_shutdown();
   printf("RUN_TURNS=%d\n", turns);
 #ifdef WEBLOX_USE_HTTP
   {

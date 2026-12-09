@@ -87,6 +87,7 @@ The option names are the ones `~/Boblox` and `~/Rum` use:
 | `--mute` | no audio |
 | `--title TEXT` | window title (e.g. the account) |
 | `--status-file PATH` | JSON status every 2 s for a launcher |
+| `--game-tap-file PATH` | JSON snapshot of live game state (self CFrame, players, UIs) at 10 Hz; defaults to `<status>.game.json`. See [`docs/GAME-TAP.md`](docs/GAME-TAP.md) |
 | `--exit-on-leave` | close when the game leaves (opt-in) |
 | `--self-test` | instantiate the engine, check the asset list, print `SMOKE_OK`, exit |
 | `--input-test` | run the DOM keyboard/text-input contract test, print `INPUT_OK`, exit |
