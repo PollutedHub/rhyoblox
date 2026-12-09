@@ -3,7 +3,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#if defined(__ANDROID__)
+#if defined(WEBLOX_IOS)
+/* Safari on an iPhone (iOS 18); "Mobile" is what WasmPlayer.js's
+ * isMobileDevice() and the 1.31 pixel-ratio cap key off there. */
+#define WEBLOX_DEFAULT_UA                                                    \
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 " \
+  "(KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+#elif defined(__ANDROID__)
 /* Chrome on Android with the reduced UA ("Android 10; K" is what Chrome
  * sends for every phone); WasmPlayer.js keys its mobile path off "Android". */
 #define WEBLOX_DEFAULT_UA                                                    \

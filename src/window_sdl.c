@@ -49,9 +49,11 @@ static int g_width = 1280, g_height = 720;
  * panel.  Elsewhere CSS size = canvas size and input is in window units. */
 static double g_css_w = 1280, g_css_h = 720, g_dpr = 1.0;
 static float g_in_scale = 1.0f; /* window units -> CSS px for mouse input */
+#if defined(WEBLOX_MOBILE) && defined(WEBLOX_HAVE_SDL3)
+static void mobile_layout(void);
+#endif
 #if defined(__ANDROID__) && defined(WEBLOX_HAVE_SDL3)
 static void* g_android_native; /* the ANativeWindow the surface was made on */
-static void android_layout(void);
 static void android_surface_check(void);
 #endif
 static int g_ready, g_should_close;
@@ -619,7 +621,7 @@ static int g_nfingers;
 static void put_touch_point(u32 at, int i, int id, float fx, float fy, bool changed) {
   size_t p = offsetof(EmsTouch, touches[0]) + (size_t)i * sizeof(EmsTouchPoint);
   int x, y;
-#if defined(__ANDROID__)
+#if defined(WEBLOX_MOBILE)
   x = (int)(fx * (float)g_css_w); y = (int)(fy * (float)g_css_h);
 #else
   x = (int)(fx * g_width); y = (int)(fy * g_height);
@@ -796,17 +798,23 @@ static void pump_sdl_events(void) {
       case SDL_EVENT_TERMINATING:
         g_should_close = 1;
         return;
-#if defined(__ANDROID__)
+#if defined(WEBLOX_MOBILE)
       case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        /* iOS refuses GPU work from the background (the command buffer
+         * fails); Android takes the window's surface away */
         fprintf(stderr, "[window] app going to background\n");
         webgpu_surface_lost();
         break;
       case SDL_EVENT_DID_ENTER_FOREGROUND:
         fprintf(stderr, "[window] app back in foreground\n");
+#if defined(__ANDROID__)
         android_surface_check();
+#else
+        webgpu_surface_restore();
+#endif
         break;
       case SDL_EVENT_LOW_MEMORY:
-        fprintf(stderr, "[window] Android reports low memory\n");
+        fprintf(stderr, "[window] the system reports low memory\n");
         break;
       case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
 #endif
@@ -815,8 +823,8 @@ static void pump_sdl_events(void) {
         if (g_window) SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
         fprintf(stderr, "[window] resized %dx%d pixels=%dx%d\n",
                 (int)event.window.data1, (int)event.window.data2, pw, ph);
-#if defined(__ANDROID__)
-        android_layout();
+#if defined(WEBLOX_MOBILE)
+        mobile_layout();
 #else
         g_width = event.window.data1;
         g_height = event.window.data2;
@@ -1069,8 +1077,8 @@ u32 w2c_env_emscripten_set_canvas_element_size(struct w2c_env* env, u32 target,
                                                u32 width, u32 height) {
   (void)env; (void)target;
   if (width > 1 && height > 1) {
-#if defined(__ANDROID__)
-    /* the canvas size follows the screen (android_layout); the engine
+#if defined(WEBLOX_MOBILE)
+    /* the canvas size follows the screen (mobile_layout); the engine
      * writing it back must not resize the phone's window */
     (void)width; (void)height;
 #else
@@ -1088,7 +1096,7 @@ u32 w2c_env_emscripten_set_canvas_element_size(struct w2c_env* env, u32 target,
 u32 w2c_env_emscripten_get_element_css_size(struct w2c_env* env, u32 target,
                                             u32 width_ptr, u32 height_ptr) {
   (void)env; (void)target;
-#if defined(__ANDROID__)
+#if defined(WEBLOX_MOBILE)
   double w = g_css_w, h = g_css_h;
 #else
   double w = (double)g_width, h = (double)g_height;
@@ -1100,7 +1108,7 @@ u32 w2c_env_emscripten_get_element_css_size(struct w2c_env* env, u32 target,
 
 f64 w2c_env_emscripten_get_device_pixel_ratio(struct w2c_env* env) {
   (void)env;
-#if defined(__ANDROID__)
+#if defined(WEBLOX_MOBILE)
   return g_dpr;
 #elif defined(WEBLOX_HAVE_SDL3)
   float scale = g_window ? SDL_GetWindowDisplayScale(g_window) : 1.0f;
@@ -1114,7 +1122,7 @@ f64 w2c_env_get_effective_device_pixel_ratio(struct w2c_env* env) {
   return w2c_env_emscripten_get_device_pixel_ratio(env);
 }
 
-#if defined(__ANDROID__)
+#if defined(WEBLOX_MOBILE)
 /* a phone: the engine shows its touch controls, as in the phone's browser */
 u32 w2c_env_has_keyboard(struct w2c_env* env) { (void)env; return 0; }
 u32 w2c_env_has_mouse(struct w2c_env* env) { (void)env; return 0; }
@@ -1358,12 +1366,12 @@ static int SDLCALL input_pipe_main(void* arg) {
 }
 #endif
 
-#if defined(__ANDROID__) && defined(WEBLOX_HAVE_SDL3)
+#if defined(WEBLOX_MOBILE) && defined(WEBLOX_HAVE_SDL3)
 /* See g_css_w above.  WEBLOX_ANDROID_DENSITY is the launcher's
  * DisplayMetrics.density (SDL's display scale is the fallback);
  * WEBLOX_RENDER_SCALE multiplies the 1.31 cap, like WasmPlayer's
  * ?renderScale= (0.5 = faster and blurrier, 2 = sharper and heavier). */
-static void android_layout(void) {
+static void mobile_layout(void) {
   int pw = 0, ph = 0;
   if (!g_window || !SDL_GetWindowSizeInPixels(g_window, &pw, &ph) || pw < 2 || ph < 2)
     return;
@@ -1385,10 +1393,12 @@ static void android_layout(void) {
   if (g_width > pw) g_width = pw;   /* never more pixels than the panel */
   if (g_height > ph) g_height = ph;
   g_in_scale = (float)(g_css_w / pw);
-  fprintf(stderr, "[window] android screen %dx%d density %.2f -> css %.0fx%.0f, canvas %dx%d (dpr %.2f)\n",
+  fprintf(stderr, "[window] phone screen %dx%d density %.2f -> css %.0fx%.0f, canvas %dx%d (dpr %.2f)\n",
           pw, ph, density, g_css_w, g_css_h, g_width, g_height, dpr);
 }
+#endif
 
+#if defined(__ANDROID__) && defined(WEBLOX_HAVE_SDL3)
 /* Android hands the app a new native window each time it comes back on
  * screen and takes it away when it leaves; the WebGPU surface goes with it. */
 static void android_surface_check(void) {
@@ -1401,7 +1411,7 @@ static void android_surface_check(void) {
     webgpu_surface_lost();
     return;
   }
-  android_layout();
+  mobile_layout();
   if (webgpu_surface_replace(native, NULL))
     fprintf(stderr, "[window] new android surface\n");
 }
@@ -1438,6 +1448,16 @@ bool weblox_window_init(int width, int height) {
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+  }
+#elif defined(WEBLOX_IOS)
+  /* iPhone: landscape, touches only as touches, the home indicator dims
+   * until swiped twice so a swipe near the edge stays game input */
+  {
+    const char* o = getenv("WEBLOX_ANDROID_ORIENTATION");
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, o && *o ? o : "LandscapeLeft LandscapeRight");
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
   }
 #endif
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -1478,6 +1498,11 @@ bool weblox_window_init(int width, int height) {
    * Vulkan swapchain is it.  The GL imports only answer name queries. */
   SDL_WindowFlags wflags = SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE;
   (void)headless;
+#elif defined(WEBLOX_IOS)
+  /* iPhone: a Metal view (Dawn's backend there), full pixel density */
+  SDL_WindowFlags wflags = SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE |
+                           SDL_WINDOW_METAL | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+  (void)headless;
 #else
   SDL_WindowFlags wflags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
   if (headless) wflags |= SDL_WINDOW_HIDDEN;
@@ -1496,9 +1521,9 @@ bool weblox_window_init(int width, int height) {
     }
   }
 #endif
-#if defined(__ANDROID__)
+#if defined(WEBLOX_MOBILE)
   g_gl_thread = (unsigned long)SDL_GetCurrentThreadID();
-  android_layout();
+  mobile_layout();
 #else
   g_gl_context = SDL_GL_CreateContext(g_window);
   if (!g_gl_context || !SDL_GL_MakeCurrent(g_window, g_gl_context)) {
@@ -1524,6 +1549,14 @@ bool weblox_window_init(int width, int height) {
 #elif defined(__ANDROID__)
     native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
     g_android_native = native;
+#elif defined(WEBLOX_IOS)
+    /* Dawn's Metal surface takes the CAMetalLayer of SDL's Metal view */
+    (void)props;
+    {
+      SDL_MetalView mv = SDL_Metal_CreateView(g_window);
+      native = mv ? SDL_Metal_GetLayer(mv) : NULL;
+      if (!native) fprintf(stderr, "[window] no Metal layer: %s\n", SDL_GetError());
+    }
 #elif defined(__APPLE__)
     native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
 #elif defined(__linux__)
@@ -1539,7 +1572,7 @@ bool weblox_window_init(int width, int height) {
     if (native) webgpu_create_surface(native, display);
   }
 #endif
-#if defined(__ANDROID__)
+#if defined(WEBLOX_MOBILE)
   if (0) {
 #else
   if (headless) {
@@ -1652,7 +1685,7 @@ void weblox_window_present(void) {
   }
   if (is_wayland) return;
   if (webgpu_surface_active() && webgpu_presents() > 0) return;
-#if defined(__ANDROID__)
+#if defined(WEBLOX_MOBILE)
   return; /* no GL context to swap */
 #endif
   screenshot_if_requested();

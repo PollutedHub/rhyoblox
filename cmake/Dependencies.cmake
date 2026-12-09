@@ -110,11 +110,17 @@ function(weblox_build_static_lib name source extra_args archive_names out_var)
   # A nested configure is its own project: an Android build has to hand it
   # the NDK toolchain, or zlib/nghttp3/ngtcp2 come out for the build machine.
   set(_cross_args "")
-  if(ANDROID)
-    list(APPEND _cross_args
-      "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
-      "-DANDROID_ABI=${ANDROID_ABI}" "-DANDROID_PLATFORM=${ANDROID_PLATFORM}"
-      "-DCMAKE_POSITION_INDEPENDENT_CODE=ON")
+  if(ANDROID OR IOS)
+    if(ANDROID)
+      list(APPEND _cross_args
+        "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
+        "-DANDROID_ABI=${ANDROID_ABI}" "-DANDROID_PLATFORM=${ANDROID_PLATFORM}")
+    else()
+      list(APPEND _cross_args
+        "-DCMAKE_SYSTEM_NAME=iOS" "-DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}"
+        "-DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    endif()
+    list(APPEND _cross_args "-DCMAKE_POSITION_INDEPENDENT_CODE=ON")
     if(OPENSSL_INCLUDE_DIR)
       list(APPEND _cross_args
         "-DOPENSSL_INCLUDE_DIR=${OPENSSL_INCLUDE_DIR}"
@@ -306,6 +312,23 @@ if(WEBLOX_DAWN_SOURCE AND NOT WEBLOX_DAWN_INCLUDE_DIR)
   if(dawn_source AND EXISTS "${dawn_source}/include")
     set(WEBLOX_DAWN_INCLUDE_DIR "${dawn_source}/include")
   endif()
+endif()
+
+# iPhones: native-dawn has no iOS archive; build-dawn-ios.yml builds the same
+# Dawn commit as one static library and publishes it on this fork.
+if(IOS AND WEBLOX_DAWN_PREBUILT AND NOT WEBLOX_DAWN_INCLUDE_DIR AND NOT WEBLOX_DAWN_LIBRARY)
+  set(_dawn_asset "dawn-ios-arm64.tar.gz")
+  set(_dawn_url "https://github.com/PollutedHub/rhyoblox/releases/download/dawn-${PIN_DAWN_VERSION}/${_dawn_asset}")
+  set(_dawn_dir "${WEBLOX_ASSET_DIR}/dawn-ios-arm64")
+  message(STATUS "Dawn for iOS: ${_dawn_asset} (${PIN_DAWN_IOS_ARM64_SHA256})")
+  weblox_fetch_tar("${_dawn_asset}" "${PIN_DAWN_IOS_ARM64_SHA256}" "${_dawn_url}" "${_dawn_dir}")
+  file(READ "${_dawn_dir}/build.json" _dawn_build)
+  string(JSON _dawn_build_dawn GET "${_dawn_build}" dawn)
+  if(NOT _dawn_build_dawn STREQUAL PIN_DAWN_VERSION)
+    message(FATAL_ERROR "${_dawn_asset} was built from Dawn ${_dawn_build_dawn}, expected ${PIN_DAWN_VERSION}")
+  endif()
+  set(WEBLOX_DAWN_INCLUDE_DIR "${_dawn_dir}/include")
+  set(WEBLOX_DAWN_LIBRARY "${_dawn_dir}/lib/libwebgpu_dawn.a")
 endif()
 
 if(WEBLOX_DAWN_PREBUILT AND NOT WEBLOX_DAWN_INCLUDE_DIR AND NOT WEBLOX_DAWN_LIBRARY)

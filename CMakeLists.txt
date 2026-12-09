@@ -30,7 +30,7 @@ endif()
 # WEBLOX_ASSET_REPO if you mirror the engine assets yourself.
 # Android engine archives are built and published by this fork
 # (build-engine.yml platforms=android-arm64); upstream has none.
-if(ANDROID)
+if(ANDROID OR IOS)
   set(_weblox_asset_repo "PollutedHub/rhyoblox")
 else()
   set(_weblox_asset_repo "kingdudely/Weblox")
@@ -77,6 +77,11 @@ if(ANDROID)
   endif()
   set(WEBLOX_PLATFORM android-arm64)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+elseif(IOS)
+  # iPhones (CMAKE_SYSTEM_NAME=iOS, arm64): the host is rhyoblox.framework,
+  # which the iPhone app embeds and calls (rhyoblox_ios_run in main.c).
+  set(WEBLOX_PLATFORM ios-arm64)
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 elseif(WIN32)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)")
     set(WEBLOX_PLATFORM windows-arm64)
@@ -120,6 +125,8 @@ if(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
     set(_engine_pin WINDOWS_ARM64)
   elseif(WEBLOX_PLATFORM STREQUAL "android-arm64")
     set(_engine_pin ANDROID_ARM64)
+  elseif(WEBLOX_PLATFORM STREQUAL "ios-arm64")
+    set(_engine_pin IOS_ARM64)
   else()
     message(FATAL_ERROR "unknown WEBLOX_PLATFORM ${WEBLOX_PLATFORM}")
   endif()
@@ -482,6 +489,23 @@ if(ANDROID)
   if(SDL3_FOUND)
     target_link_libraries(rhyoblox PRIVATE ${WEBLOX_SDL3_LIB})
   endif()
+elseif(IOS)
+  add_library(rhyoblox SHARED src/main.c)
+  set_target_properties(rhyoblox PROPERTIES
+    FRAMEWORK TRUE
+    MACOSX_FRAMEWORK_IDENTIFIER com.pollutedhub.rhyoblox
+    MACOSX_FRAMEWORK_BUNDLE_VERSION 1
+    MACOSX_FRAMEWORK_SHORT_VERSION_STRING 1.0
+    INSTALL_NAME_DIR "@rpath"
+    BUILD_WITH_INSTALL_NAME_DIR TRUE)
+  # Dawn (static, C++) and SDL's UIKit/Metal code
+  target_link_libraries(rhyoblox PRIVATE c++
+    "-framework Foundation" "-framework UIKit" "-framework Metal"
+    "-framework QuartzCore" "-framework IOSurface" "-framework CoreGraphics"
+    "-framework Security")
+  if(SDL3_FOUND)
+    target_link_libraries(rhyoblox PRIVATE ${WEBLOX_SDL3_LIB})
+  endif()
 else()
   add_executable(rhyoblox src/main.c)
 endif()
@@ -501,6 +525,9 @@ endif()
 # weblox_build_info.h is generated into the build directory; it carries the
 # build commit, the client version and the engine pin for `rhyoblox --version`.
 target_include_directories(rhyoblox PRIVATE "${CMAKE_BINARY_DIR}")
+if(IOS)
+  target_compile_definitions(webloxhost PUBLIC WEBLOX_IOS=1)
+endif()
 target_link_libraries(rhyoblox PRIVATE wc_stubs Threads::Threads)
 if(SDL3_FOUND)
   target_compile_definitions(webloxhost PUBLIC WEBLOX_HAVE_SDL3=1)
@@ -826,7 +853,7 @@ add_test(NAME smoke COMMAND rhyoblox --self-test)
 
 # First unit test: the bounds rules every guest access goes through.  It links
 # the host archive because guest_ptr() reads g_mem through mem.c.
-if(NOT ANDROID)
+if(NOT ANDROID AND NOT IOS)
   add_executable(guest_bounds tests/guest_bounds.c)
   target_link_libraries(guest_bounds PRIVATE webloxhost)
   add_test(NAME guest_bounds COMMAND guest_bounds)

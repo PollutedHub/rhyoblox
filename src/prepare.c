@@ -72,6 +72,8 @@ static char* fetch_live_settings(void) {
   static const char url[] =
 #if defined(__ANDROID__)
     "https://clientsettingscdn.roblox.com/v2/settings/application/AndroidWebClientApp";
+#elif defined(WEBLOX_IOS)
+    "https://clientsettingscdn.roblox.com/v2/settings/application/iOSWebClientApp";
 #else
     "https://clientsettingscdn.roblox.com/v2/settings/application/WebClientApp";
 #endif
@@ -525,12 +527,19 @@ int weblox_prepare(w2c_WebClient* inst) {
   }
 
   if (!no_bind || !*no_bind) {
+    {
+      /* WasmPlayer.js: set_pretend_platform(isAndroid ? "mobile" : "desktop");
+       * Safari on an iPhone is not "Android", so the page says "desktop"
+       * there.  WEBLOX_PRETEND_PLATFORM overrides it for testing. */
 #if defined(__ANDROID__)
-    /* WasmPlayer.js: set_pretend_platform(isAndroid ? "mobile" : "desktop") */
-    failures += !call(inst, "set_pretend_platform", weblox_arg_string("mobile"));
+      const char* plat = "mobile";
 #else
-    failures += !call(inst, "set_pretend_platform", weblox_arg_string("desktop"));
+      const char* plat = "desktop";
 #endif
+      const char* want = getenv("WEBLOX_PRETEND_PLATFORM");
+      if (want && *want) plat = want;
+      failures += !call(inst, "set_pretend_platform", weblox_arg_string(plat));
+    }
     failures += !call(inst, "set_roblox_base_url",
                       weblox_arg_string("https://www.roblox.com/"));
     failures += !call(inst, "set_channel", weblox_arg_string(""));

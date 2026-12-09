@@ -1195,6 +1195,11 @@ void webgpu_surface_lost(void) {
   g_surface_gone = 1;
 }
 
+void webgpu_surface_restore(void) {
+  if (g_surface_gone) fprintf(stderr, "[gpu] surface back\n");
+  g_surface_gone = 0;
+}
+
 bool webgpu_surface_replace(void* native_window, void* native_display) {
 #if defined(WEBLOX_HAVE_DAWN) && defined(WEBLOX_HAVE_DAWN_SURFACE)
   void* old = g_surface;

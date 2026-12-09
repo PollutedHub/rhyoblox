@@ -5,6 +5,13 @@
 
 #include "WC.h"
 
+/* Phones: Android (__ANDROID__) and iPhone (WEBLOX_IOS, set by CMake for an
+ * iOS build).  Both run the page's mobile layout and touch input, and draw
+ * with WebGPU only (no GLES context). */
+#if defined(__ANDROID__) || defined(WEBLOX_IOS)
+#define WEBLOX_MOBILE 1
+#endif
+
 extern wasm_rt_shared_memory_t g_mem;
 extern struct w2c_env g_env;
 extern struct w2c_wasi__snapshot__preview1 g_wasi;

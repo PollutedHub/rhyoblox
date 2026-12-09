@@ -64,17 +64,26 @@ static int cpu_count(void) {
   return cached;
 }
 
-#if defined(__ANDROID__)
-/* Android: what WasmPlayer.js reports in Chrome on an Android phone
- * (hostOS 4, mobile true).  The engine picks the touch UI and the mobile
- * platform from these, the same as it does in the phone's browser. */
+#if defined(WEBLOX_MOBILE)
+/* Phones: what WasmPlayer.js reports in the phone's browser (Chrome on
+ * Android: hostOS 4; Safari on iPhone: hostOS 3; mobile true).  The engine
+ * picks the touch UI from these, the same as in the browser.  The
+ * WEBLOX_ANDROID_* values are passed by either phone launcher. */
 static const char* android_info_string(const char* key) {
   if (!strcmp(key, "hostOS") || !strcmp(key, "osName") ||
       !strcmp(key, "platform"))
+#if defined(WEBLOX_IOS)
+    return "iOS";
+#else
     return "Android";
+#endif
   if (!strcmp(key, "osVersion")) {
     const char* v = getenv("WEBLOX_ANDROID_RELEASE");
+#if defined(WEBLOX_IOS)
+    return v && *v ? v : "18.0";
+#else
     return v && *v ? v : "14";
+#endif
   }
   if (!strcmp(key, "deviceModel")) {
     const char* v = getenv("WEBLOX_ANDROID_MODEL");
@@ -95,7 +104,7 @@ static const char* android_info_string(const char* key) {
 
 static const char* info_string(const char* key) {
   if (!key) return "";
-#if defined(__ANDROID__)
+#if defined(WEBLOX_MOBILE)
   {
     const char* a = android_info_string(key);
     if (a) return a;
@@ -132,8 +141,12 @@ static const char* info_string(const char* key) {
 
 static int info_int(const char* key) {
   if (!key) return 0;
-#if defined(__ANDROID__)
+#if defined(WEBLOX_MOBILE)
+#if defined(WEBLOX_IOS)
+  if (!strcmp(key, "hostOS") || !strcmp(key, "platform")) return 3; /* iOS */
+#else
   if (!strcmp(key, "hostOS") || !strcmp(key, "platform")) return 4; /* Android */
+#endif
   if (!strcmp(key, "mobile") || !strcmp(key, "isMobile")) return 1;
   if (!strcmp(key, "memoryMB")) return atoi(android_info_string(key));
 #endif
@@ -208,7 +221,7 @@ u32 w2c_env_emscripten_resize_heap(struct w2c_env* env, u32 want) {
 u32 w2c_env_is_mobile_browser(struct w2c_env* env) {
   WEBLOX_IMPORT_TRACE_CALL("w2c_env_is_mobile_browser", (u64)(uintptr_t)env);
   (void)env;
-#if defined(__ANDROID__)
+#if defined(WEBLOX_MOBILE)
   return 1;
 #else
   return 0;
@@ -218,7 +231,7 @@ u32 w2c_env_is_mobile_browser(struct w2c_env* env) {
 u32 w2c_env_is_touch_mobile(struct w2c_env* env) {
   WEBLOX_IMPORT_TRACE_CALL("w2c_env_is_touch_mobile", (u64)(uintptr_t)env);
   (void)env;
-#if defined(__ANDROID__)
+#if defined(WEBLOX_MOBILE)
   return 1;
 #else
   return 0;
@@ -230,7 +243,7 @@ u32 w2c_env_is_touch_screen_device(struct w2c_env* env) {
   (void)env;
   // navigator.maxTouchPoints > 0: SDL's equivalent is a registered touch
   // device.  A desktop with no touch screen reports 0, matching Chrome.
-#if defined(__ANDROID__)
+#if defined(WEBLOX_MOBILE)
   return 1;  /* a phone always has one, even before SDL has seen a finger */
 #elif defined(WEBLOX_HAVE_SDL3)
   int count = 0;

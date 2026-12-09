@@ -33,6 +33,7 @@ void* webgpu_surface_handle(void);
  * back as a new native window.  Presents are skipped while it is gone; the
  * replacement is configured like the engine's last SurfaceConfigure. */
 void webgpu_surface_lost(void);
+void webgpu_surface_restore(void); /* iOS: the same layer is back on screen */
 bool webgpu_surface_replace(void* native_window, void* native_display);
 /* The adapter's vendor/device names (host info gpuVendor/gpuRenderer where
  * there is no GL context to ask). */

@@ -29,9 +29,16 @@
  * thread; this header renames main() below to it. */
 #include <SDL3/SDL_main.h>
 #endif
-#if defined(__ANDROID__)
+#if defined(WEBLOX_MOBILE)
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+#if defined(WEBLOX_IOS)
+#include <sys/mman.h>
+#include <pthread.h>
+/* The iPhone app owns UIApplicationMain; SDL_main.h would take it over. */
+#define SDL_MAIN_HANDLED
+#include <SDL3/SDL_main.h>
 #endif
 #include <errno.h>
 #include <stdio.h>
@@ -709,6 +716,47 @@ static void allocate_memory(void) {
   g_mem.page_size = (u32)page_size;
   g_mem.is64 = is64 != 0;
   InitializeCriticalSection(&g_mem.mem_lock);
+#elif defined(WEBLOX_IOS)
+  /* iOS caps an app's address space (a sideloaded app has no
+   * extended-virtual-addressing entitlement), so WABT's 8 GiB guard
+   * reservation, or even the 4 GiB maximum, can fail.  The page gives the
+   * engine FIntWasmMemoryPages (32768 = 2 GiB, initial = maximum) and it never
+   * grows, so map that much (lazily: untouched pages cost nothing) and keep as
+   * much PROT_NONE guard behind it as the system allows, so a stray access
+   * faults instead of landing in another mapping.  WEBLOX_MEMORY_PAGES
+   * overrides the page count. */
+  u64 pages = 32768;
+  {
+    const char* e = getenv("WEBLOX_MEMORY_PAGES");
+    if (e && *e && atoll(e) > 0) pages = (u64)atoll(e);
+    if (pages > max_pages) pages = max_pages;
+  }
+  const u64 bytes = pages * page_size;
+  static const u64 totals[] = {8ull << 30, 6ull << 30, 4ull << 30, 3ull << 30, 0};
+  unsigned char* base = MAP_FAILED;
+  u64 reserved = 0;
+  for (size_t i = 0; i < sizeof totals / sizeof totals[0]; ++i) {
+    reserved = totals[i] ? totals[i] : bytes;
+    if (reserved < bytes) continue;
+    base = (unsigned char*)mmap(NULL, (size_t)reserved, PROT_NONE,
+                                MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (base != MAP_FAILED) break;
+  }
+  if (base == MAP_FAILED || mprotect(base, (size_t)bytes, PROT_READ | PROT_WRITE) != 0) {
+    fprintf(stderr, "guest memory: mmap of %llu MiB failed\n",
+            (unsigned long long)(bytes >> 20));
+    abort();
+  }
+  fprintf(stderr, "[mem] guest %llu MiB in a %llu MiB reservation\n",
+          (unsigned long long)(bytes >> 20), (unsigned long long)(reserved >> 20));
+  g_mem.data = (void*)base;
+  g_mem.data_end = base + bytes;
+  g_mem.pages = pages;
+  g_mem.max_pages = pages;
+  g_mem.size = bytes;
+  g_mem.page_size = (u32)page_size;
+  g_mem.is64 = is64 != 0;
+  pthread_mutex_init(&g_mem.mem_lock, NULL);
 #else
   // mmap reserves 4 GiB lazily; commit nothing until the guest touches it.
   wasm_rt_allocate_memory_shared(&g_mem, max_pages, max_pages, is64,
@@ -720,6 +768,8 @@ static void free_memory(void) {
 #ifdef _WIN32
   DeleteCriticalSection(&g_mem.mem_lock);
   VirtualFree((void*)g_mem.data, 0, MEM_RELEASE);
+#elif defined(WEBLOX_IOS)
+  /* the process ends with the game (the app exits after rhyoblox_ios_run) */
 #else
   wasm_rt_free_memory_shared(&g_mem);
 #endif
@@ -773,6 +823,18 @@ static char** utf8_argv(int* argc, char** argv) {
 }
 #endif
 
+#if defined(WEBLOX_IOS)
+/* The iPhone app (Swift, UIKit) calls this on the main thread to run one
+ * game, then exits: the host's globals are one game's.  The launch settings
+ * are environment variables set by the app before the call. */
+#define main rhyoblox_main
+int rhyoblox_main(int argc, char** argv);
+__attribute__((visibility("default"))) int rhyoblox_ios_run(int argc, char** argv) {
+  SDL_SetMainReady();
+  return rhyoblox_main(argc, argv);
+}
+#endif
+
 int main(int argc, char** argv) {
   const long long t_start = now_ns();
   setvbuf(stdout, NULL, _IONBF, 0);
@@ -798,8 +860,12 @@ int main(int argc, char** argv) {
    * OpenSSL-style hashed directory, which OpenSSL (WebTransport) reads
    * through SSL_CERT_DIR.  curl is built with the same path. */
   if (!getenv("SSL_CERT_DIR")) set_env("SSL_CERT_DIR", "/system/etc/security/cacerts");
+  fprintf(stderr, "[host] android build\n");
+#endif
+#if defined(WEBLOX_MOBILE)
   /* An app process starts in "/", which it cannot write; the cache and asset
-   * paths (WC_ROOT ".", data/...) are relative, so move to the app's folder. */
+   * paths (WC_ROOT ".", data/...) are relative, so move to the app's folder.
+   * (iOS: the app passes SSL_CERT_FILE, its bundled CA list.) */
   {
     const char* wd = getenv("WEBLOX_WORKDIR");
     if (wd && *wd) {
@@ -807,7 +873,6 @@ int main(int argc, char** argv) {
       if (chdir(wd) != 0) fprintf(stderr, "[host] chdir %s failed: %s\n", wd, strerror(errno));
     }
   }
-  fprintf(stderr, "[host] android build\n");
 #endif
 
   cli_options opt;
