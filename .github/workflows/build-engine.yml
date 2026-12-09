@@ -38,7 +38,7 @@ on:
         default: ''
         type: string
       platforms:
-        description: 'Comma-separated subset of linux-x64,linux-arm64,macos-arm64,macos-x64,windows-x64,windows-arm64; all by default'
+        description: 'Comma-separated subset of linux-x64,linux-arm64,macos-arm64,macos-x64,windows-x64,windows-arm64,android-arm64; all by default'
         required: false
         default: 'all'
         type: string
@@ -82,6 +82,11 @@ jobs:
             platform: windows-x64
           - os: windows-11-arm
             platform: windows-arm64
+          # Android phones: cross-compiled on x64 Linux with the runner's NDK
+          # (ANDROID_NDK_LATEST_HOME).  -fPIC because the host links the
+          # archive into librhyoblox.so, which the app loads with System.load.
+          - os: ubuntu-24.04
+            platform: android-arm64
     defaults:
       run:
         shell: bash
@@ -136,6 +141,7 @@ jobs:
               linux-arm64)      echo linux-arm64 ;;
               windows|windows-x64) echo windows-x64 ;;
               windows-arm64)    echo windows-arm64 ;;
+              android|android-arm64) echo android-arm64 ;;
               *)                 echo "$1" ;;
             esac
           }
@@ -223,6 +229,13 @@ jobs:
             echo "CC=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
             echo "CXX=$llvm_prefix/bin/clang++" >> "$GITHUB_ENV"
             cc=$llvm_prefix/bin/clang
+          elif [ "$PLATFORM" = android-arm64 ]; then
+            ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+            bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            [ -x "$bin/clang" ] || { echo "Android NDK clang not found under '$ndk'" >&2; exit 1; }
+            echo "CC=$bin/clang" >> "$GITHUB_ENV"
+            echo "AR=$bin/llvm-ar" >> "$GITHUB_ENV"
+            cc=$bin/clang
           else
             cc=$(command -v clang || command -v cc)
           fi
@@ -410,6 +423,7 @@ jobs:
           target_flags=""
           case "$PLATFORM" in
             windows-arm64) target_flags="--target=aarch64-pc-windows-msvc" ;;
+            android-arm64) target_flags="--target=aarch64-linux-android29 -fPIC" ;;
           esac
           flags="-w -Wno-incompatible-pointer-types $extra $target_flags -fno-stack-protector -pipe -ivfsoverlay $overlay \
             -I$gen -I$root/deps/wabt -I$simde"
@@ -494,9 +508,9 @@ jobs:
           obj=$root/build-ci/obj
           out=$root/build-ci/out
           mkdir -p "$out"
-          ar_tool=$(command -v llvm-ar || command -v ar)
+          ar_tool=${AR:-$(command -v llvm-ar || command -v ar)}
           case "$PLATFORM" in
-            linux-x64|linux-arm64|macos-arm64|macos-x64) lib="$out/libwebloxengine.a" ;;
+            linux-x64|linux-arm64|macos-arm64|macos-x64|android-arm64) lib="$out/libwebloxengine.a" ;;
             windows-x64|windows-arm64)                   lib="$out/webloxengine.lib" ;;
             *) echo "unsupported platform: $PLATFORM" >&2; exit 1 ;;
           esac
@@ -517,7 +531,7 @@ jobs:
           set -euo pipefail
           cd "$PWD/build-ci/out"
           case "$PLATFORM" in
-            linux-x64|linux-arm64|macos-arm64|macos-x64) lib=libwebloxengine.a ;;
+            linux-x64|linux-arm64|macos-arm64|macos-x64|android-arm64) lib=libwebloxengine.a ;;
             windows-x64|windows-arm64)                   lib=webloxengine.lib ;;
           esac
           mkdir -p stage/lib stage/include

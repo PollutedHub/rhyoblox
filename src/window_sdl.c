@@ -41,6 +41,19 @@ static SDL_Window* g_window;
 static SDL_GLContext g_gl_context;
 #endif
 static int g_width = 1280, g_height = 720;
+/* Android: the canvas is laid out the way Chrome on a phone lays it out.  CSS
+ * size = window pixels / screen density, the canvas = CSS size * the
+ * effective pixel ratio, which WasmPlayer.js caps at 1.31 on mobile.  The
+ * engine renders at the canvas size and the compositor scales it to the
+ * screen, so a 2400x1080 phone draws about 1140x510 instead of the whole
+ * panel.  Elsewhere CSS size = canvas size and input is in window units. */
+static double g_css_w = 1280, g_css_h = 720, g_dpr = 1.0;
+static float g_in_scale = 1.0f; /* window units -> CSS px for mouse input */
+#if defined(__ANDROID__) && defined(WEBLOX_HAVE_SDL3)
+static void* g_android_native; /* the ANativeWindow the surface was made on */
+static void android_layout(void);
+static void android_surface_check(void);
+#endif
 static int g_ready, g_should_close;
 // Thread that had the GL context made current.  Recorded through SDL so gl.c
 // can tell an engine draw on the context thread from one that is a no-op.
@@ -595,23 +608,59 @@ static void fill_mouse(u32 at, int x, int y, int dx, int dy, Uint16 button, Uint
   put_i32_at(at, offsetof(EmsMouse, targetY), y);
 }
 
-static void fill_touch(u32 at, int type, const SDL_TouchFingerEvent* finger) {
-  put_f64_at(at, offsetof(EmsTouch, timestamp), (double)finger->timestamp / 1e6);
-  put_i32_at(at, offsetof(EmsTouch, numTouches), 1);
-  size_t p = offsetof(EmsTouch, touches[0]);
-  put_i32_at(at, p + offsetof(EmsTouchPoint, identifier), (int)finger->fingerID);
-  int x = (int)(finger->x * g_width), y = (int)(finger->y * g_height);
+/* Fingers currently down.  A browser touch event lists every touch on the
+ * screen with isChanged on the ones this event is about (emscripten's
+ * EmscriptenTouchEvent), and the engine's thumbstick and camera drag each
+ * follow their own finger, so the list has to hold all of them. */
+typedef struct { SDL_FingerID id; float x, y; } live_finger;
+static live_finger g_fingers[32];
+static int g_nfingers;
+
+static void put_touch_point(u32 at, int i, int id, float fx, float fy, bool changed) {
+  size_t p = offsetof(EmsTouch, touches[0]) + (size_t)i * sizeof(EmsTouchPoint);
+  int x, y;
+#if defined(__ANDROID__)
+  x = (int)(fx * (float)g_css_w); y = (int)(fy * (float)g_css_h);
+#else
+  x = (int)(fx * g_width); y = (int)(fy * g_height);
+#endif
+  put_i32_at(at, p + offsetof(EmsTouchPoint, identifier), id);
   put_i32_at(at, p + offsetof(EmsTouchPoint, screenX), x);
   put_i32_at(at, p + offsetof(EmsTouchPoint, screenY), y);
   put_i32_at(at, p + offsetof(EmsTouchPoint, clientX), x);
   put_i32_at(at, p + offsetof(EmsTouchPoint, clientY), y);
   put_i32_at(at, p + offsetof(EmsTouchPoint, pageX), x);
   put_i32_at(at, p + offsetof(EmsTouchPoint, pageY), y);
-  put_bool_at(at, p + offsetof(EmsTouchPoint, isChanged), type != SDL_EVENT_FINGER_MOTION);
+  put_bool_at(at, p + offsetof(EmsTouchPoint, isChanged), changed);
   put_bool_at(at, p + offsetof(EmsTouchPoint, onTarget), true);
   put_i32_at(at, p + offsetof(EmsTouchPoint, targetX), x);
   put_i32_at(at, p + offsetof(EmsTouchPoint, targetY), y);
-  (void)type;
+  put_i32_at(at, p + offsetof(EmsTouchPoint, canvasX), x);
+  put_i32_at(at, p + offsetof(EmsTouchPoint, canvasY), y);
+}
+
+static void fill_touch(u32 at, int type, const SDL_TouchFingerEvent* finger) {
+  put_f64_at(at, offsetof(EmsTouch, timestamp), (double)finger->timestamp / 1e6);
+  int k = -1;
+  for (int i = 0; i < g_nfingers; ++i)
+    if (g_fingers[i].id == finger->fingerID) { k = i; break; }
+  if (k < 0 && type != SDL_EVENT_FINGER_UP && type != SDL_EVENT_FINGER_CANCELED &&
+      g_nfingers < 32) {
+    k = g_nfingers++;
+    g_fingers[k].id = finger->fingerID;
+  }
+  if (k >= 0) { g_fingers[k].x = finger->x; g_fingers[k].y = finger->y; }
+  int n = 0;
+  for (int i = 0; i < g_nfingers && n < 32; ++i, ++n)
+    put_touch_point(at, n, (int)g_fingers[i].id, g_fingers[i].x, g_fingers[i].y,
+                    g_fingers[i].id == finger->fingerID);
+  if (k < 0 && n < 32) /* an up for a finger never seen down */
+    put_touch_point(at, n++, (int)finger->fingerID, finger->x, finger->y, true);
+  put_i32_at(at, offsetof(EmsTouch, numTouches), n);
+  /* the lifted finger is in this event (isChanged) and then leaves the list */
+  if ((type == SDL_EVENT_FINGER_UP || type == SDL_EVENT_FINGER_CANCELED) && k >= 0) {
+    g_fingers[k] = g_fingers[--g_nfingers];
+  }
 }
 
 /* The page reads pads through the Gamepad API's "standard" layout, which is
@@ -712,6 +761,9 @@ static void log_window_event(const SDL_Event* e) {
 static void pump_sdl_events(void) {
   SDL_Event event;
   g_scratch_used = 0;
+#if defined(__ANDROID__)
+  android_surface_check();
+#endif
   if (g_vpad_on != g_vpad_announced) { /* the virtual pad was plugged in / out */
     g_vpad_announced = g_vpad_on;
     int real = 0;
@@ -730,17 +782,46 @@ static void pump_sdl_events(void) {
   }
   while (SDL_PollEvent(&event)) {
     log_window_event(&event);
+#if defined(__ANDROID__)
+    /* the phone's back button: Escape, which opens the game menu like the
+     * browser's back gesture does not (SDL would close the activity) */
+    if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
+        event.key.scancode == SDL_SCANCODE_AC_BACK) {
+      event.key.scancode = SDL_SCANCODE_ESCAPE;
+      event.key.key = SDLK_ESCAPE;
+    }
+#endif
     switch (event.type) {
       case SDL_EVENT_QUIT:
+      case SDL_EVENT_TERMINATING:
         g_should_close = 1;
         return;
+#if defined(__ANDROID__)
+      case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        fprintf(stderr, "[window] app going to background\n");
+        webgpu_surface_lost();
+        break;
+      case SDL_EVENT_DID_ENTER_FOREGROUND:
+        fprintf(stderr, "[window] app back in foreground\n");
+        android_surface_check();
+        break;
+      case SDL_EVENT_LOW_MEMORY:
+        fprintf(stderr, "[window] Android reports low memory\n");
+        break;
+      case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+#endif
       case SDL_EVENT_WINDOW_RESIZED: {
         int pw = 0, ph = 0;
         if (g_window) SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
         fprintf(stderr, "[window] resized %dx%d pixels=%dx%d\n",
                 (int)event.window.data1, (int)event.window.data2, pw, ph);
+#if defined(__ANDROID__)
+        android_layout();
+#else
         g_width = event.window.data1;
         g_height = event.window.data2;
+        g_css_w = g_width; g_css_h = g_height;
+#endif
         break;
       }
       case SDL_EVENT_TEXT_EDITING: {
@@ -844,7 +925,8 @@ static void pump_sdl_events(void) {
         if (!at) break;
         memset(guest_ptr(at, sizeof(EmsMouse)), 0, sizeof(EmsMouse));
         Uint16 button = (Uint16)dom_button(event.button.button);
-        fill_mouse(at, (int)event.button.x, (int)event.button.y, 0, 0, button,
+        fill_mouse(at, (int)(event.button.x * g_in_scale),
+                   (int)(event.button.y * g_in_scale), 0, 0, button,
                    event.button.timestamp);
         bool down = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
         dispatch(down ? CB_MOUSEDOWN : CB_MOUSEUP,
@@ -856,7 +938,8 @@ static void pump_sdl_events(void) {
         u32 at = scratch(sizeof(EmsMouse));
         if (!at) break;
         memset(guest_ptr(at, sizeof(EmsMouse)), 0, sizeof(EmsMouse));
-        fill_mouse(at, (int)event.motion.x, (int)event.motion.y,
+        fill_mouse(at, (int)(event.motion.x * g_in_scale),
+                   (int)(event.motion.y * g_in_scale),
                    (int)event.motion.xrel, (int)event.motion.yrel, 0xffffu,
                    event.motion.timestamp);
         dispatch(CB_MOUSEMOVE, 8 /* MOUSEMOVE */, at);
@@ -878,12 +961,15 @@ static void pump_sdl_events(void) {
       }
       case SDL_EVENT_FINGER_DOWN:
       case SDL_EVENT_FINGER_UP:
+      case SDL_EVENT_FINGER_CANCELED:
       case SDL_EVENT_FINGER_MOTION: {
         weblox_pointer_source_touch();
         int type = event.type == SDL_EVENT_FINGER_DOWN ? 22 :
-                   event.type == SDL_EVENT_FINGER_UP ? 23 : 24;
+                   event.type == SDL_EVENT_FINGER_UP ? 23 :
+                   event.type == SDL_EVENT_FINGER_CANCELED ? 25 : 24;
         u32 kind = event.type == SDL_EVENT_FINGER_DOWN ? CB_TOUCHSTART :
-                   event.type == SDL_EVENT_FINGER_UP ? CB_TOUCHEND : CB_TOUCHMOVE;
+                   event.type == SDL_EVENT_FINGER_UP ? CB_TOUCHEND :
+                   event.type == SDL_EVENT_FINGER_CANCELED ? CB_TOUCHCANCEL : CB_TOUCHMOVE;
         u32 at = scratch(sizeof(EmsTouch));
         if (!at) break;
         memset(guest_ptr(at, sizeof(EmsTouch)), 0, sizeof(EmsTouch));
@@ -983,10 +1069,17 @@ u32 w2c_env_emscripten_set_canvas_element_size(struct w2c_env* env, u32 target,
                                                u32 width, u32 height) {
   (void)env; (void)target;
   if (width > 1 && height > 1) {
+#if defined(__ANDROID__)
+    /* the canvas size follows the screen (android_layout); the engine
+     * writing it back must not resize the phone's window */
+    (void)width; (void)height;
+#else
     g_width = (int)width;
     g_height = (int)height;
+    g_css_w = g_width; g_css_h = g_height;
 #if defined(WEBLOX_HAVE_SDL3)
     if (g_window) SDL_SetWindowSize(g_window, g_width, g_height);
+#endif
 #endif
   }
   return 0;
@@ -995,7 +1088,11 @@ u32 w2c_env_emscripten_set_canvas_element_size(struct w2c_env* env, u32 target,
 u32 w2c_env_emscripten_get_element_css_size(struct w2c_env* env, u32 target,
                                             u32 width_ptr, u32 height_ptr) {
   (void)env; (void)target;
+#if defined(__ANDROID__)
+  double w = g_css_w, h = g_css_h;
+#else
   double w = (double)g_width, h = (double)g_height;
+#endif
   put_at(width_ptr, 0, &w, 8);
   put_at(height_ptr, 0, &h, 8);
   return 0;
@@ -1003,7 +1100,9 @@ u32 w2c_env_emscripten_get_element_css_size(struct w2c_env* env, u32 target,
 
 f64 w2c_env_emscripten_get_device_pixel_ratio(struct w2c_env* env) {
   (void)env;
-#if defined(WEBLOX_HAVE_SDL3)
+#if defined(__ANDROID__)
+  return g_dpr;
+#elif defined(WEBLOX_HAVE_SDL3)
   float scale = g_window ? SDL_GetWindowDisplayScale(g_window) : 1.0f;
   return (f64)scale;
 #else
@@ -1015,8 +1114,14 @@ f64 w2c_env_get_effective_device_pixel_ratio(struct w2c_env* env) {
   return w2c_env_emscripten_get_device_pixel_ratio(env);
 }
 
+#if defined(__ANDROID__)
+/* a phone: the engine shows its touch controls, as in the phone's browser */
+u32 w2c_env_has_keyboard(struct w2c_env* env) { (void)env; return 0; }
+u32 w2c_env_has_mouse(struct w2c_env* env) { (void)env; return 0; }
+#else
 u32 w2c_env_has_keyboard(struct w2c_env* env) { (void)env; return 1; }
 u32 w2c_env_has_mouse(struct w2c_env* env) { (void)env; return 1; }
+#endif
 
 u32 w2c_env_applyPendingCanvasResize(struct w2c_env* env, u32 a, u32 b) {
   (void)env; (void)a; (void)b;
@@ -1253,6 +1358,55 @@ static int SDLCALL input_pipe_main(void* arg) {
 }
 #endif
 
+#if defined(__ANDROID__) && defined(WEBLOX_HAVE_SDL3)
+/* See g_css_w above.  WEBLOX_ANDROID_DENSITY is the launcher's
+ * DisplayMetrics.density (SDL's display scale is the fallback);
+ * WEBLOX_RENDER_SCALE multiplies the 1.31 cap, like WasmPlayer's
+ * ?renderScale= (0.5 = faster and blurrier, 2 = sharper and heavier). */
+static void android_layout(void) {
+  int pw = 0, ph = 0;
+  if (!g_window || !SDL_GetWindowSizeInPixels(g_window, &pw, &ph) || pw < 2 || ph < 2)
+    return;
+  double density = 0;
+  const char* d = getenv("WEBLOX_ANDROID_DENSITY");
+  if (d && *d) density = atof(d);
+  if (!(density > 0.5 && density < 8)) density = SDL_GetWindowDisplayScale(g_window);
+  if (!(density > 0.5 && density < 8)) density = 1.0;
+  double scale = 1.0;
+  const char* r = getenv("WEBLOX_RENDER_SCALE");
+  if (r && *r) scale = atof(r);
+  if (!(scale >= 0.25 && scale <= 3.0)) scale = 1.0;
+  double dpr = (density < 1.31 ? density : 1.31) * scale;
+  g_css_w = pw / density;
+  g_css_h = ph / density;
+  g_dpr = dpr;
+  g_width = (int)(g_css_w * dpr + 0.5);
+  g_height = (int)(g_css_h * dpr + 0.5);
+  if (g_width > pw) g_width = pw;   /* never more pixels than the panel */
+  if (g_height > ph) g_height = ph;
+  g_in_scale = (float)(g_css_w / pw);
+  fprintf(stderr, "[window] android screen %dx%d density %.2f -> css %.0fx%.0f, canvas %dx%d (dpr %.2f)\n",
+          pw, ph, density, g_css_w, g_css_h, g_width, g_height, dpr);
+}
+
+/* Android hands the app a new native window each time it comes back on
+ * screen and takes it away when it leaves; the WebGPU surface goes with it. */
+static void android_surface_check(void) {
+  if (!g_window) return;
+  SDL_PropertiesID props = SDL_GetWindowProperties(g_window);
+  void* native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+  if (native == g_android_native) return;
+  g_android_native = native;
+  if (!native) {
+    webgpu_surface_lost();
+    return;
+  }
+  android_layout();
+  if (webgpu_surface_replace(native, NULL))
+    fprintf(stderr, "[window] new android surface\n");
+}
+#endif
+
 bool weblox_window_init(int width, int height) {
   if (width > 0) g_width = width;
   if (height > 0) g_height = height;
@@ -1270,7 +1424,23 @@ bool weblox_window_init(int width, int height) {
   SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
   /* Prefer X11 (XWayland) on Linux: the WebGPU surface and the engine's
    * renderer both work there.  Fall back to Wayland if X11 is unavailable. */
-#if defined(__linux__)
+#if defined(__ANDROID__)
+  /* Landscape like the Roblox app; touches are not also sent as mouse
+   * events (the engine would see every tap twice); the back button reaches
+   * the pump (Escape) instead of closing the activity.  With
+   * WEBLOX_ANDROID_BACKGROUND=1 the game keeps running while another app is
+   * on screen (the launcher holds a foreground service for that). */
+  {
+    const char* o = getenv("WEBLOX_ANDROID_ORIENTATION");
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, o && *o ? o : "LandscapeLeft LandscapeRight");
+    const char* bg = getenv("WEBLOX_ANDROID_BACKGROUND");
+    SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, bg && *bg == '1' ? "0" : "1");
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+  }
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
   if (!SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11") ||
       !SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {
     SDL_Quit();
@@ -1303,8 +1473,15 @@ bool weblox_window_init(int width, int height) {
     snprintf(title, sizeof title, "rhyoblox");
   const char* headless_opt = getenv("WEBLOX_HEADLESS");
   const int headless = headless_opt && *headless_opt && strcmp(headless_opt, "0") != 0;
+#if defined(__ANDROID__)
+  /* No GLES context: an Android window takes one GPU producer, and Dawn's
+   * Vulkan swapchain is it.  The GL imports only answer name queries. */
+  SDL_WindowFlags wflags = SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE;
+  (void)headless;
+#else
   SDL_WindowFlags wflags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
   if (headless) wflags |= SDL_WINDOW_HIDDEN;
+#endif
   g_window = SDL_CreateWindow(title, g_width, g_height, wflags);
   if (!g_window) {
     fprintf(stderr, "[window] SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -1319,6 +1496,10 @@ bool weblox_window_init(int width, int height) {
     }
   }
 #endif
+#if defined(__ANDROID__)
+  g_gl_thread = (unsigned long)SDL_GetCurrentThreadID();
+  android_layout();
+#else
   g_gl_context = SDL_GL_CreateContext(g_window);
   if (!g_gl_context || !SDL_GL_MakeCurrent(g_window, g_gl_context)) {
     fprintf(stderr, "[window] GLES context failed: %s\n", SDL_GetError());
@@ -1330,6 +1511,7 @@ bool weblox_window_init(int width, int height) {
     fprintf(stderr, "[window] GL loader failed\n");
     return false;
   }
+#endif
 #if defined(WEBLOX_HAVE_DAWN)
   /* WebGPU is optional: a failed adapter/device/surface only logs, it never
    * prevents the GLES window (or the smoke test) from running. */
@@ -1339,6 +1521,9 @@ bool weblox_window_init(int width, int height) {
     SDL_PropertiesID props = SDL_GetWindowProperties(g_window);
 #if defined(_WIN32)
     native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+#elif defined(__ANDROID__)
+    native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+    g_android_native = native;
 #elif defined(__APPLE__)
     native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
 #elif defined(__linux__)
@@ -1354,7 +1539,11 @@ bool weblox_window_init(int width, int height) {
     if (native) webgpu_create_surface(native, display);
   }
 #endif
+#if defined(__ANDROID__)
+  if (0) {
+#else
   if (headless) {
+#endif
     g_visible = 0;
     g_focused = 0;
     fprintf(stderr, "[window] headless: window stays hidden\n");
@@ -1463,6 +1652,9 @@ void weblox_window_present(void) {
   }
   if (is_wayland) return;
   if (webgpu_surface_active() && webgpu_presents() > 0) return;
+#if defined(__ANDROID__)
+  return; /* no GL context to swap */
+#endif
   screenshot_if_requested();
   if (g_ready && g_window) SDL_GL_SwapWindow(g_window);
 #else

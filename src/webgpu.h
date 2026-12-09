@@ -29,6 +29,15 @@ u32 webgpu_device_handle(void);
 // surface descriptor is unavailable; the layer stays inert in that case.
 bool webgpu_create_surface(void* native_window, void* native_display);
 void* webgpu_surface_handle(void);
+/* Android: the window's surface went away (app left the screen) or came
+ * back as a new native window.  Presents are skipped while it is gone; the
+ * replacement is configured like the engine's last SurfaceConfigure. */
+void webgpu_surface_lost(void);
+bool webgpu_surface_replace(void* native_window, void* native_display);
+/* The adapter's vendor/device names (host info gpuVendor/gpuRenderer where
+ * there is no GL context to ask). */
+const char* webgpu_adapter_vendor(void);
+const char* webgpu_adapter_renderer(void);
 
 // True when a WebGPU surface owns the window.  The SDL GL swap must be skipped
 // only after WebGPU has actually presented: a created surface with zero

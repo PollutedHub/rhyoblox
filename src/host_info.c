@@ -11,6 +11,7 @@
 #include "abort_debug.h"
 #include "guest.h"
 #include "gl.h"
+#include "webgpu.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -20,6 +21,10 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#elif defined(__ANDROID__)
+/* bionic has backtrace() only from API 33; the unwinder works on every level */
+#include <dlfcn.h>
+#include <unwind.h>
 #elif defined(__linux__) || defined(__APPLE__)
 #include <execinfo.h>
 #endif
@@ -59,8 +64,43 @@ static int cpu_count(void) {
   return cached;
 }
 
+#if defined(__ANDROID__)
+/* Android: what WasmPlayer.js reports in Chrome on an Android phone
+ * (hostOS 4, mobile true).  The engine picks the touch UI and the mobile
+ * platform from these, the same as it does in the phone's browser. */
+static const char* android_info_string(const char* key) {
+  if (!strcmp(key, "hostOS") || !strcmp(key, "osName") ||
+      !strcmp(key, "platform"))
+    return "Android";
+  if (!strcmp(key, "osVersion")) {
+    const char* v = getenv("WEBLOX_ANDROID_RELEASE");
+    return v && *v ? v : "14";
+  }
+  if (!strcmp(key, "deviceModel")) {
+    const char* v = getenv("WEBLOX_ANDROID_MODEL");
+    return v && *v ? v : "K";
+  }
+  if (!strcmp(key, "deviceType")) return "phone";
+  if (!strcmp(key, "mobile") || !strcmp(key, "isMobile")) return "1";
+  if (!strcmp(key, "architecture")) return "arm64";
+  if (!strcmp(key, "gpuVendor")) return webgpu_adapter_vendor();
+  if (!strcmp(key, "gpuRenderer")) return webgpu_adapter_renderer();
+  if (!strcmp(key, "memoryMB")) {
+    const char* v = getenv("WEBLOX_ANDROID_MEMORY_MB");
+    return v && *v ? v : "4096";
+  }
+  return NULL;
+}
+#endif
+
 static const char* info_string(const char* key) {
   if (!key) return "";
+#if defined(__ANDROID__)
+  {
+    const char* a = android_info_string(key);
+    if (a) return a;
+  }
+#endif
   if (!strcmp(key, "hostOS") || !strcmp(key, "osName") ||
       !strcmp(key, "platform"))
     return "Linux";
@@ -92,6 +132,11 @@ static const char* info_string(const char* key) {
 
 static int info_int(const char* key) {
   if (!key) return 0;
+#if defined(__ANDROID__)
+  if (!strcmp(key, "hostOS") || !strcmp(key, "platform")) return 4; /* Android */
+  if (!strcmp(key, "mobile") || !strcmp(key, "isMobile")) return 1;
+  if (!strcmp(key, "memoryMB")) return atoi(android_info_string(key));
+#endif
   if (!strcmp(key, "hostOS") || !strcmp(key, "platform")) return 5; /* Linux */
   if (!strcmp(key, "mobile") || !strcmp(key, "isMobile")) return 0;
   if (!strcmp(key, "screenWidthDip") || !strcmp(key, "screenWidthPx"))
@@ -163,13 +208,21 @@ u32 w2c_env_emscripten_resize_heap(struct w2c_env* env, u32 want) {
 u32 w2c_env_is_mobile_browser(struct w2c_env* env) {
   WEBLOX_IMPORT_TRACE_CALL("w2c_env_is_mobile_browser", (u64)(uintptr_t)env);
   (void)env;
+#if defined(__ANDROID__)
+  return 1;
+#else
   return 0;
+#endif
 }
 
 u32 w2c_env_is_touch_mobile(struct w2c_env* env) {
   WEBLOX_IMPORT_TRACE_CALL("w2c_env_is_touch_mobile", (u64)(uintptr_t)env);
   (void)env;
+#if defined(__ANDROID__)
+  return 1;
+#else
   return 0;
+#endif
 }
 
 u32 w2c_env_is_touch_screen_device(struct w2c_env* env) {
@@ -177,7 +230,9 @@ u32 w2c_env_is_touch_screen_device(struct w2c_env* env) {
   (void)env;
   // navigator.maxTouchPoints > 0: SDL's equivalent is a registered touch
   // device.  A desktop with no touch screen reports 0, matching Chrome.
-#if defined(WEBLOX_HAVE_SDL3)
+#if defined(__ANDROID__)
+  return 1;  /* a phone always has one, even before SDL has seen a finger */
+#elif defined(WEBLOX_HAVE_SDL3)
   int count = 0;
   SDL_TouchID* ids = SDL_GetTouchDevices(&count);
   if (ids) SDL_free(ids);
@@ -306,6 +361,15 @@ void weblox_crash_log(const char* fmt, ...) {
 
 static void crash_attrs_log(void);
 
+#if defined(__ANDROID__)
+static _Unwind_Reason_Code android_bt_step(struct _Unwind_Context* ctx, void* arg) {
+  struct bt { void* pc[64]; int n; }* st = arg;
+  uintptr_t pc = _Unwind_GetIP(ctx);
+  if (pc && st->n < 64) st->pc[st->n++] = (void*)pc;
+  return st->n < 64 ? _URC_NO_REASON : _URC_END_OF_STACK;
+}
+#endif
+
 void w2c_env_report_crash(struct w2c_env* env, u32 a, u32 b, u32 c, u32 d,
                           u32 e) {
   WEBLOX_IMPORT_TRACE_CALL(
@@ -329,6 +393,20 @@ void w2c_env_report_crash(struct w2c_env* env, u32 a, u32 b, u32 c, u32 d,
       weblox_crash_log("[bt] #%u %p rva=%#llx\n", (unsigned)i, frames[i],
                        base ? (unsigned long long)(addr - (uintptr_t)base)
                             : 0ULL);
+    }
+  }
+#elif defined(__ANDROID__)
+  {
+    struct bt { void* pc[64]; int n; } st = {{0}, 0};
+    _Unwind_Backtrace(android_bt_step, &st);
+    for (int i = 0; i < st.n; ++i) {
+      Dl_info di;
+      if (dladdr(st.pc[i], &di) && di.dli_fname)
+        weblox_crash_log("[bt] #%d %p %s+%#lx %s\n", i, st.pc[i], di.dli_fname,
+                         (unsigned long)((char*)st.pc[i] - (char*)di.dli_fbase),
+                         di.dli_sname ? di.dli_sname : "");
+      else
+        weblox_crash_log("[bt] #%d %p\n", i, st.pc[i]);
     }
   }
 #elif defined(__linux__) || defined(__APPLE__)

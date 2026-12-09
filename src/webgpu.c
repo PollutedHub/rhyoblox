@@ -1119,6 +1119,13 @@ bool webgpu_create_surface(void* native_window, void* native_display) {
   metal.chain.sType = st;
   metal.layer = native_window;
   desc.nextInChain = (WGPUChainedStruct*)&metal;
+#elif defined(__ANDROID__)
+  (void)native_display;
+  static WGPUSurfaceSourceAndroidNativeWindow anw;
+  memset(&anw, 0, sizeof anw);
+  anw.chain.sType = WGPUSType_SurfaceSourceAndroidNativeWindow;
+  anw.window = native_window;
+  desc.nextInChain = (WGPUChainedStruct*)&anw;
 #elif defined(__linux__)
   const char* drv = SDL_GetCurrentVideoDriver();
   if (drv && !strcmp(drv, "wayland")) {
@@ -1172,6 +1179,79 @@ bool webgpu_create_surface(void* native_window, void* native_display) {
 }
 
 void* webgpu_surface_handle(void) { return g_surface; }
+
+/* The engine's last SurfaceConfigure, kept so a replacement surface (Android
+ * destroys the window's surface whenever the app leaves the screen) can be
+ * configured the same way without the engine knowing.  The engine keeps its
+ * handle to the first surface; SurfaceConfigure and present always use the
+ * live one, so the swap is invisible to it. */
+static WGPUSurfaceConfiguration g_saved_cfg;
+static WGPUTextureFormat g_saved_view_fmts[8];
+static int g_saved_cfg_ok;
+static volatile int g_surface_gone;
+
+void webgpu_surface_lost(void) {
+  if (!g_surface_gone) fprintf(stderr, "[gpu] surface lost (window hidden)\n");
+  g_surface_gone = 1;
+}
+
+bool webgpu_surface_replace(void* native_window, void* native_display) {
+#if defined(WEBLOX_HAVE_DAWN) && defined(WEBLOX_HAVE_DAWN_SURFACE)
+  void* old = g_surface;
+  g_surface = NULL;
+  if (!webgpu_create_surface(native_window, native_display)) {
+    g_surface = old;
+    return false;
+  }
+  if (g_saved_cfg_ok) {
+    g_saved_cfg.viewFormats = g_saved_cfg.viewFormatCount ? g_saved_view_fmts : NULL;
+    wgpuSurfaceConfigure((WGPUSurface)g_surface, &g_saved_cfg);
+  }
+  /* the engine still holds its own reference to the old surface (taken in
+   * InstanceCreateSurface); this drops only the host's */
+  if (old) {
+    wgpuSurfaceUnconfigure((WGPUSurface)old);
+    wgpuSurfaceRelease((WGPUSurface)old);
+  }
+  g_surface_gone = 0;
+  fprintf(stderr, "[gpu] surface replaced (configured=%d)\n", g_saved_cfg_ok);
+  return true;
+#else
+  (void)native_window; (void)native_display;
+  return false;
+#endif
+}
+
+#if defined(WEBLOX_HAVE_DAWN) && defined(WGPU_STRLEN)
+static char g_gpu_vendor[128], g_gpu_renderer[256];
+static void gpu_adapter_names(void) {
+  static int done;
+  if (done || !g_adapter) return;
+  done = 1;
+  WGPUAdapterInfo info;
+  memset(&info, 0, sizeof info);
+  if (wgpuAdapterGetInfo(g_adapter, &info) != WGPUStatus_Success) return;
+  #define SV_COPY(dst, sv) do { size_t n_ = (sv).data ? ((sv).length == WGPU_STRLEN ? strlen((sv).data) : (sv).length) : 0; \
+    if (n_ >= sizeof dst) n_ = sizeof dst - 1; if (n_) memcpy(dst, (sv).data, n_); dst[n_] = 0; } while (0)
+  SV_COPY(g_gpu_vendor, info.vendor);
+  SV_COPY(g_gpu_renderer, info.device);
+  if (!g_gpu_renderer[0]) SV_COPY(g_gpu_renderer, info.description);
+  #undef SV_COPY
+  wgpuAdapterInfoFreeMembers(info);
+  fprintf(stderr, "[gpu] adapter vendor=\"%s\" device=\"%s\"\n", g_gpu_vendor, g_gpu_renderer);
+}
+const char* webgpu_adapter_vendor(void) {
+  gpu_adapter_names();
+  return g_gpu_vendor[0] ? g_gpu_vendor : "ARM";
+}
+const char* webgpu_adapter_renderer(void) {
+  gpu_adapter_names();
+  return g_gpu_renderer[0] ? g_gpu_renderer : "Mali-G78";
+}
+#else
+const char* webgpu_adapter_vendor(void) { return ""; }
+const char* webgpu_adapter_renderer(void) { return ""; }
+#endif
 
 static int wc_stall_log(void) {
   if (g_stall_log_cached < 0) g_stall_log_cached = getenv("WC_STALL_LOG") != NULL;
@@ -1818,6 +1898,16 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     if (gpu_trace())
       fprintf(stderr, "[gpu] surface configure %ux%u fmt=%d usage=%x\n",
               c.width, c.height, (int)c.format, (unsigned)c.usage);
+    /* remember it for a replacement surface (webgpu_surface_replace) */
+    g_saved_cfg = c;
+    if (g_saved_cfg.viewFormatCount > 8) g_saved_cfg.viewFormatCount = 8;
+    for (size_t i = 0; i < g_saved_cfg.viewFormatCount; ++i)
+      g_saved_view_fmts[i] = c.viewFormats[i];
+    g_saved_cfg_ok = 1;
+    /* the live surface, not the engine's handle: after a replacement they
+     * differ and the engine's one is no longer on screen */
+    if (g_surface && (void*)s != g_surface) s = (WGPUSurface)g_surface;
+    if (g_surface_gone) return 0;
     wgpuSurfaceConfigure(s, &c);
     return 0;
   }
@@ -2294,6 +2384,13 @@ void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
 #if defined(WEBLOX_HAVE_DAWN) && defined(WEBLOX_HAVE_DAWN_SURFACE)
   (void)device;
   if (!g_surface) return;
+  if (g_surface_gone) {
+    /* the window is off screen (Android, app in the background): still run
+     * the engine's work so the game keeps going, show nothing */
+    WGPUCommandBuffer cmd = (WGPUCommandBuffer)gpu_get(command_buffer);
+    if (cmd && g_queue) wgpuQueueSubmit(g_queue, 1, &cmd);
+    return;
+  }
   if (cover_active()) {
     /* the loading cover is on screen: the engine's frame is drawn (its work
      * still runs) but not shown; it counts as a frame for the health line */
