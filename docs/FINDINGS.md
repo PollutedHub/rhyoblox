@@ -64,7 +64,13 @@ keeps as much PROT_NONE guard behind it as `mmap` allows (8, 6, 4, 3 GiB
 tried in turn). There is no Metal work from the background on iOS: presents
 stop on `WILL_ENTER_BACKGROUND` and resume on `DID_ENTER_FOREGROUND` (same
 layer). OpenSSL gets the CA list from the app (`SSL_CERT_FILE`, curl.se's
-`cacert.pem` packed with the framework). Not yet run on a phone.
+`cacert.pem` packed with the framework). Engine: build-engine run 48287181994 compiled every TU at O3 on the
+Apple Silicon `macos-15` runner (3 parallel TUs) in 4 h 50 m;
+`engine-ios-arm64-static-o3.tar.zst` is 93,207,020 B. The same day the
+Android O3 leg took a 16 GB GitHub runner down twice (out of memory), and an
+arm64 macOS backup run (48327603229) was never picked up ("not acquired by
+Runner of type hosted"), so the iOS leg now runs on `macos-15-intel`.
+Not yet run on a phone.
 
 ### Android (arm64 phones) build (2026-12-09)
 

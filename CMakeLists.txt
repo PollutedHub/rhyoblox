@@ -134,7 +134,9 @@ if(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
   # O1 and the rest at O3 (build-engine.yml wc0_opt=O1): at O3 for arm64 it
   # took the 16 GB GitHub runner down twice (runs 48283114939, 48293009733).
   # The asset then carries the "-wc0o1" suffix.
-  if(ANDROID OR IOS)
+  # (iOS's published archive is full O3: run 48287181994 finished on the
+  # Apple Silicon runner, so iOS has no suffix.)
+  if(ANDROID)
     set(_variant_default "-wc0o1")
   else()
     set(_variant_default "")
