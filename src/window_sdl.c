@@ -614,26 +614,64 @@ static void fill_touch(u32 at, int type, const SDL_TouchFingerEvent* finger) {
   (void)type;
 }
 
-static void fill_gamepad(u32 at, SDL_Gamepad* pad, bool connected, int index) {
-  if (!pad) return;
+/* The page reads pads through the Gamepad API's "standard" layout, which is
+ * not SDL's order: buttons 0-3 A/B/X/Y, 4-5 LB/RB, 6-7 LT/RT (analog), 8-9
+ * Back/Start, 10-11 stick clicks, 12-15 d-pad up/down/left/right, 16 Guide;
+ * axes 0-3 left x/y, right x/y (triggers are buttons there, not axes).  The
+ * host used to copy SDL's indices straight across, so every button past
+ * Y and both triggers landed in the wrong slot (2026-12-09). */
+#define STD_BUTTONS 17
+#define STD_AXES 4
+static void fill_std(u32 at, const double* axes, const double* buttons,
+                     bool connected, int index, const char* name) {
   put_f64_at(at, offsetof(EmsGamepad, timestamp), (double)SDL_GetTicksNS() / 1e6);
-  put_i32_at(at, offsetof(EmsGamepad, numAxes), 0);
-  put_i32_at(at, offsetof(EmsGamepad, numButtons), 0);
-  for (int i = 0; i < SDL_GAMEPAD_AXIS_COUNT && i < 64; ++i)
-    put_f64_at(at, offsetof(EmsGamepad, axis) + sizeof(double) * (size_t)i,
-               SDL_GetGamepadAxis(pad, (SDL_GamepadAxis)i) / 32767.0);
-  put_i32_at(at, offsetof(EmsGamepad, numAxes), SDL_GAMEPAD_AXIS_COUNT);
-  for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT && i < 64; ++i) {
-    bool pressed = SDL_GetGamepadButton(pad, (SDL_GamepadButton)i);
-    put_f64_at(at, offsetof(EmsGamepad, analogButton) + sizeof(double) * (size_t)i,
-               pressed ? 1.0 : 0.0);
-    put_bool_at(at, offsetof(EmsGamepad, digitalButton) + (size_t)i, pressed);
+  for (int i = 0; i < STD_AXES; ++i)
+    put_f64_at(at, offsetof(EmsGamepad, axis) + sizeof(double) * (size_t)i, axes[i]);
+  put_i32_at(at, offsetof(EmsGamepad, numAxes), STD_AXES);
+  for (int i = 0; i < STD_BUTTONS; ++i) {
+    put_f64_at(at, offsetof(EmsGamepad, analogButton) + sizeof(double) * (size_t)i, buttons[i]);
+    put_bool_at(at, offsetof(EmsGamepad, digitalButton) + (size_t)i, buttons[i] > 0.1);
   }
-  put_i32_at(at, offsetof(EmsGamepad, numButtons), SDL_GAMEPAD_BUTTON_COUNT);
+  put_i32_at(at, offsetof(EmsGamepad, numButtons), STD_BUTTONS);
   put_bool_at(at, offsetof(EmsGamepad, connected), connected);
   put_i32_at(at, offsetof(EmsGamepad, index), index);
-  put_str_at(at, offsetof(EmsGamepad, id), SDL_GetGamepadName(pad), 64);
+  put_str_at(at, offsetof(EmsGamepad, id), name ? name : "Gamepad", 64);
   put_str_at(at, offsetof(EmsGamepad, mapping), "standard", 64);
+}
+
+static void fill_gamepad(u32 at, SDL_Gamepad* pad, bool connected, int index) {
+  if (!pad) return;
+  static const SDL_GamepadButton order[STD_BUTTONS] = {
+      SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST,
+      SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
+      SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_INVALID,
+      SDL_GAMEPAD_BUTTON_INVALID, SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START,
+      SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK,
+      SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN,
+      SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
+      SDL_GAMEPAD_BUTTON_GUIDE};
+  double axes[STD_AXES], buttons[STD_BUTTONS];
+  axes[0] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX) / 32767.0;
+  axes[1] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY) / 32767.0;
+  axes[2] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX) / 32767.0;
+  axes[3] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY) / 32767.0;
+  for (int i = 0; i < STD_BUTTONS; ++i)
+    buttons[i] = order[i] != SDL_GAMEPAD_BUTTON_INVALID && SDL_GetGamepadButton(pad, order[i]) ? 1.0 : 0.0;
+  buttons[6] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) / 32767.0;
+  buttons[7] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) / 32767.0;
+  fill_std(at, axes, buttons, connected, index, SDL_GetGamepadName(pad));
+}
+
+/* Virtual pad (input pipe "pad ..." lines): a standard gamepad that exists
+ * once a launcher first uses it, listed after the real ones. */
+static SDL_SpinLock g_vpad_lock;
+static double g_vpad_axes[STD_AXES], g_vpad_buttons[STD_BUTTONS];
+static int g_vpad_on, g_vpad_announced;
+static void vpad_snapshot(double* axes, double* buttons) {
+  SDL_LockSpinlock(&g_vpad_lock);
+  memcpy(axes, g_vpad_axes, sizeof g_vpad_axes);
+  memcpy(buttons, g_vpad_buttons, sizeof g_vpad_buttons);
+  SDL_UnlockSpinlock(&g_vpad_lock);
 }
 
 /* One line per window state change, so a log shows what the user did right
@@ -674,6 +712,22 @@ static void log_window_event(const SDL_Event* e) {
 static void pump_sdl_events(void) {
   SDL_Event event;
   g_scratch_used = 0;
+  if (g_vpad_on != g_vpad_announced) { /* the virtual pad was plugged in / out */
+    g_vpad_announced = g_vpad_on;
+    int real = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&real);
+    if (ids) SDL_free(ids);
+    u32 at = scratch(sizeof(EmsGamepad));
+    if (at) {
+      double axes[STD_AXES], buttons[STD_BUTTONS];
+      vpad_snapshot(axes, buttons);
+      memset(guest_ptr(at, sizeof(EmsGamepad)), 0, sizeof(EmsGamepad));
+      fill_std(at, axes, buttons, g_vpad_on != 0, real, "Rhyolite virtual gamepad");
+      dispatch(g_vpad_on ? CB_GAMEPAD_CONNECTED : CB_GAMEPAD_DISCONNECTED,
+               g_vpad_on ? 26 : 27, at);
+    }
+    fprintf(stderr, "[input] virtual gamepad %s\n", g_vpad_on ? "connected" : "removed");
+  }
   while (SDL_PollEvent(&event)) {
     log_window_event(&event);
     switch (event.type) {
@@ -1002,7 +1056,8 @@ u32 w2c_env_emscripten_get_num_gamepads(struct w2c_env* env) {
   int count = 0;
   SDL_JoystickID* pads = SDL_GetGamepads(&count);
   if (pads) SDL_free(pads);
-  return (u32)(count > 0 ? count : 0);
+  if (count < 0) count = 0;
+  return (u32)count + (g_vpad_announced ? 1u : 0u);
 #else
   return 0;
 #endif
@@ -1020,6 +1075,10 @@ u32 w2c_env_emscripten_get_gamepad_status(struct w2c_env* env, u32 index, u32 ou
     SDL_Gamepad* pad = SDL_GetGamepadFromID(ids[index]);
     fill_gamepad(at, pad, true, (int)index);
     if (pad) SDL_CloseGamepad(pad);
+  } else if (g_vpad_announced && index == (u32)(count > 0 ? count : 0)) {
+    double axes[STD_AXES], buttons[STD_BUTTONS];
+    vpad_snapshot(axes, buttons);
+    fill_std(at, axes, buttons, true, (int)index, "Rhyolite virtual gamepad");
   }
   if (ids) SDL_free(ids);
 #endif
@@ -1043,7 +1102,10 @@ u32 w2c_env_emscripten_get_gamepad_status(struct w2c_env* env, u32 index, u32 ou
  *   key down|up <SDL scancode>        e.g. "key down 44" (Space)
  *   mouse move <fx> <fy>              position as 0..1 of the window
  *   mouse down|up <1|2|3> <fx> <fy>   left, middle, right
- *   wheel <dy>                        +1 = one notch up */
+ *   wheel <dy>                        +1 = one notch up
+ *   pad button <0-16> <0..1>          virtual standard gamepad (6/7 = LT/RT)
+ *   pad axis <0-3> <-1..1>            left x/y, right x/y
+ *   pad off                           unplug the virtual gamepad */
 static SDL_Keymod g_pipe_mod;
 static float g_pipe_x, g_pipe_y;
 
@@ -1100,6 +1162,27 @@ static void pipe_line(char* line) {
     e.button.x = a * (float)g_width; e.button.y = b * (float)g_height;
     g_pipe_x = e.button.x; g_pipe_y = e.button.y;
     SDL_PushEvent(&e);
+    return;
+  }
+  if (!strncmp(line, "pad ", 4)) {
+    int idx = 0;
+    if (sscanf(line, "pad button %d %f", &idx, &a) == 2 && idx >= 0 && idx < STD_BUTTONS) {
+      SDL_LockSpinlock(&g_vpad_lock);
+      g_vpad_buttons[idx] = a < 0 ? 0 : a > 1 ? 1 : a;
+      SDL_UnlockSpinlock(&g_vpad_lock);
+      g_vpad_on = 1;
+    } else if (sscanf(line, "pad axis %d %f", &idx, &a) == 2 && idx >= 0 && idx < STD_AXES) {
+      SDL_LockSpinlock(&g_vpad_lock);
+      g_vpad_axes[idx] = a < -1 ? -1 : a > 1 ? 1 : a;
+      SDL_UnlockSpinlock(&g_vpad_lock);
+      g_vpad_on = 1;
+    } else if (!strcmp(line, "pad off")) {
+      SDL_LockSpinlock(&g_vpad_lock);
+      memset(g_vpad_axes, 0, sizeof g_vpad_axes);
+      memset(g_vpad_buttons, 0, sizeof g_vpad_buttons);
+      SDL_UnlockSpinlock(&g_vpad_lock);
+      g_vpad_on = 0;
+    }
     return;
   }
   if (sscanf(line, "wheel %f", &a) == 1) {

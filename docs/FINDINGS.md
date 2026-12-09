@@ -2,6 +2,21 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Gamepads use the standard layout; virtual gamepad on the input pipe (2026-12-09)
+
+`fill_gamepad` copied SDL's button and axis order straight into the page's
+Gamepad API struct, which the engine reads in the W3C "standard" layout. Only
+A/B/X/Y lined up: SDL puts Back/Guide/Start at 4-6 where the standard layout
+has LB/RB/LT, and SDL's triggers are axes 4-5 while the standard layout has them
+as analog buttons 6-7. Both now go through `fill_std` with the standard order
+(17 buttons, 4 axes, triggers as analog buttons).
+
+The input pipe also drives a virtual standard gamepad: `pad button <0-16>
+<0..1>`, `pad axis <0-3> <-1..1>`, `pad off`. It is announced to the engine
+(`gamepadconnected`) on the first `pad` line, counted after the real pads by
+`emscripten_get_num_gamepads`, and read by `emscripten_get_gamepad_status`.
+Not yet confirmed by a run.
+
 ### Background input pipe (2026-12-09)
 
 `WEBLOX_INPUT_PIPE=1` starts `rbx-input-pipe`, a named-pipe server on
