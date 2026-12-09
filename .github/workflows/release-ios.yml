@@ -147,6 +147,38 @@ jobs:
           (cd dist && zip -q -r -y -9 rhyoblox-ios-arm64.zip rhyoblox-ios-arm64)
           ls -lh "$out/rhyoblox.framework" dist/rhyoblox-ios-arm64.zip
 
+      # The Rhyolite iOS app with this framework in it, built in the same run:
+      # no second queue and nothing to wait for between them.  Rhyolite's own
+      # ios.yml still builds the app when the app changes (it embeds the
+      # framework from this release).
+      - name: IPA (Rhyolite Remote with the WebClient)
+        if: steps.pin.outputs.skip != 'true'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 https://github.com/PollutedHub/Rhyolite.git "$RUNNER_TEMP/rhyolite"
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          cd "$RUNNER_TEMP/rhyolite/ios"
+          xcodegen generate >/dev/null
+          set +e
+          xcodebuild -project RhyoliteRemote.xcodeproj -target RhyoliteRemote -configuration Release -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION=1.1.$GITHUB_RUN_NUMBER CURRENT_PROJECT_VERSION=$((1000 + GITHUB_RUN_NUMBER)) \
+            SYMROOT="$PWD/build" build > build.log 2>&1
+          code=$?
+          set -e
+          if [ $code -ne 0 ]; then grep -E 'error:' build.log | sort -u | head -30; tail -20 build.log; exit 1; fi
+          app=build/Release-iphoneos/RhyoliteRemote.app
+          src="$GITHUB_WORKSPACE/dist/rhyoblox-ios-arm64"
+          mkdir -p "$app/Frameworks" "$app/rhyoblox"
+          cp -R "$src/rhyoblox.framework" "$app/Frameworks/"
+          cp -R "$src/data" "$app/rhyoblox/"
+          cp "$src/build-id.txt" "$app/rhyoblox/"
+          mkdir -p Payload && cp -R "$app" Payload/
+          zip -qr -y "$GITHUB_WORKSPACE/dist/RhyoliteRemote.ipa" Payload
+          ls -lh "$GITHUB_WORKSPACE/dist/RhyoliteRemote.ipa"
+
       - name: Publish ios-latest
         if: steps.pin.outputs.skip != 'true'
         env:
@@ -158,10 +190,11 @@ jobs:
           {
             echo "Auto-built from \`main\` @ \`${GITHUB_SHA:0:12}\`: the WebClient for iPhones (arm64, iOS 15+)."
             echo ""
-            echo "Not installed by hand: the Rhyolite iOS app's build embeds \`rhyoblox.framework\` in RhyoliteRemote.ipa."
+            echo "**RhyoliteRemote.ipa** here is the Rhyolite iOS app with this WebClient in it: sideload that."
+            echo "rhyoblox-ios-arm64.zip is the framework the app's own build embeds."
           } > "$notes"
           gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
           git push origin :refs/tags/"$TAG" 2>/dev/null || true
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
             --title "rhyoblox (iOS arm64)" --notes-file "$notes" --prerelease \
-            dist/build-id.txt dist/rhyoblox-ios-arm64.zip
+            dist/build-id.txt dist/rhyoblox-ios-arm64.zip dist/RhyoliteRemote.ipa
