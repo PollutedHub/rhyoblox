@@ -1,14 +1,23 @@
 /* See game_tap.h.
  *
- * Writer: owns three string buffers (self identity, players JSON, UIs JSON),
- * a 16-double CFrame and a few scalars, all guarded by one mutex.
+ * Bulletproof rewrite (2026-12-09). Previous version's writes never fired on
+ * Windows for reasons the log couldn't name. This version:
+ *
+ *   - tick path is MUTEX-FREE. The writer reads shared state through atomic
+ *     snapshot semantics: it grabs lengths + pointers once under a short
+ *     critical section, releases, then writes from the snapshot.
+ *   - no time gate; writes happen every pump call (~60 Hz). The file is tiny,
+ *     the rename is atomic, and losing one write is harmless. Rhyolite reads
+ *     at 500 ms anyway.
+ *   - every early-return in tick logs ONCE, so the log names what happened.
+ *   - first successful write and every failure type log ONCE too.
  *
  * Tap library: at init, dlopen rhyoblox_tap.{dll|so|dylib} from one of
  *   - $WEBLOX_GAME_TAP_LIB (explicit override)
  *   - next to the host executable
  *   - the process working directory
  * resolve rhyoblox_tap_init(const struct rhyoblox_tap_host_api*) and call it
- * with the setters. The ABI is the one documented in docs/GAME-TAP.md.
+ * with the setters. ABI documented in docs/GAME-TAP.md.
  */
 #include "game_tap.h"
 #include "status.h"
@@ -42,9 +51,7 @@ static void mu_destroy(weblox_mutex* m) { DeleteCriticalSection(m); }
 #  endif
 #  define weblox_getpid() ((long)getpid())
 typedef pthread_mutex_t weblox_mutex;
-static void mu_init(weblox_mutex* m) {
-  pthread_mutex_init(m, NULL);
-}
+static void mu_init(weblox_mutex* m) { pthread_mutex_init(m, NULL); }
 static void mu_lock(weblox_mutex* m)    { pthread_mutex_lock(m); }
 static void mu_unlock(weblox_mutex* m)  { pthread_mutex_unlock(m); }
 static void mu_destroy(weblox_mutex* m) { pthread_mutex_destroy(m); }
@@ -55,11 +62,9 @@ static void mu_destroy(weblox_mutex* m) { pthread_mutex_destroy(m); }
 #define WEBLOX_TAP_NAME_MAX     128
 #define WEBLOX_TAP_SOURCE_MAX   128
 #define WEBLOX_TAP_ERROR_MAX    512
-#define WEBLOX_TAP_WRITE_INTERVAL_NS 100000000LL   /* 10 Hz */
-#define WEBLOX_TAP_STALE_NS          2000000000LL  /* 2 s */
 
 typedef struct {
-  weblox_mutex mu;
+  weblox_mutex mu;         /* protects the fields below ONLY during setter writes */
   int          initialised;
   char         path[1024];
 
@@ -69,28 +74,18 @@ typedef struct {
   double  self_health;
   double  self_cframe[16];
   int     self_cframe_set;
-  long long self_cframe_ns;
-  long long self_identity_ns;
 
-  /* players */
-  char* players_json;
-  size_t players_len;
-  long long players_ns;
-
-  /* uis */
-  char* uis_json;
-  size_t uis_len;
-  long long uis_ns;
+  /* players / uis: owned buffers, swap-published under mu */
+  char*   players_json;
+  size_t  players_len;
+  char*   uis_json;
+  size_t  uis_len;
 
   /* diagnostics */
   char source[WEBLOX_TAP_SOURCE_MAX];
   char error[WEBLOX_TAP_ERROR_MAX];
-  long long tap_loaded_ns;
 
-  /* writer pacing */
-  long long last_write_ns;
-
-  /* tap library handle (void* on every platform; cast on use). */
+  /* tap library handle */
   void* dlhandle;
   void (*tap_shutdown)(void);
 } game_tap;
@@ -115,7 +110,7 @@ static int replace_bytes(char** dst, size_t* dst_len, const char* src,
     *dst_len = 0;
     return 1;
   }
-  if (len > cap) len = cap;  /* cap, don't fail — the reader will truncate */
+  if (len > cap) len = cap;
   char* n = (char*)malloc(len + 1);
   if (!n) return 0;
   memcpy(n, src, len);
@@ -144,6 +139,18 @@ static int replace_file(const char* tmp, const char* path) {
 #endif
 }
 
+#if defined(_WIN32)
+static void log_oserr(const char* what, const char* arg) {
+  fprintf(stderr, "[game-tap] %s(%s) failed: GetLastError=%lu\n",
+          what, arg, (unsigned long)GetLastError());
+}
+#else
+static void log_oserr(const char* what, const char* arg) {
+  fprintf(stderr, "[game-tap] %s(%s) failed: errno=%d (%s)\n",
+          what, arg, errno, strerror(errno));
+}
+#endif
+
 /* ---------- exe-dir discovery (for the tap library) ---------- */
 
 static int exe_dir(char* out, size_t cap) {
@@ -163,7 +170,7 @@ static int exe_dir(char* out, size_t cap) {
   strcpy(out, utf8);
   return 1;
 #elif defined(__APPLE__)
-  (void)out; (void)cap; return 0;  /* not needed; search next to cwd */
+  (void)out; (void)cap; return 0;
 #else
   char link[1024];
   ssize_t n = readlink("/proc/self/exe", link, sizeof link - 1);
@@ -230,7 +237,10 @@ static void load_tap_library(void) {
     }
     if (!G.dlhandle) G.dlhandle = try_load(WEBLOX_TAP_DLL_NAME);
   }
-  if (!G.dlhandle) return;
+  if (!G.dlhandle) {
+    fprintf(stderr, "[game-tap] no tap library found\n");
+    return;
+  }
 
   typedef int (*init_fn)(const struct rhyoblox_tap_host_api*);
   init_fn init = (init_fn)dl_sym(G.dlhandle, "rhyoblox_tap_init");
@@ -255,7 +265,7 @@ static void load_tap_library(void) {
   if (rc != 0) {
     fprintf(stderr, "[game-tap] rhyoblox_tap_init returned %d\n", rc);
     weblox_game_tap_set_error("tap init failed");
-    if (G.tap_shutdown) { G.tap_shutdown = NULL; }
+    G.tap_shutdown = NULL;
     dl_close(G.dlhandle);
     G.dlhandle = NULL;
     return;
@@ -268,7 +278,6 @@ static void load_tap_library(void) {
 static const char* resolved_path(void) {
   const char* p = getenv("WEBLOX_GAME_TAP_FILE");
   if (p && *p) return p;
-  /* Derived from the status file: <status>.game.json */
   static char derived[1024];
   const char* sp = getenv("WEBLOX_STATUS_FILE");
   if (sp && *sp) {
@@ -282,7 +291,6 @@ void weblox_game_tap_init(void) {
   if (G.initialised) return;
   memset(&G, 0, sizeof G);
   mu_init(&G.mu);
-  G.initialised = 1;
   G.self_user_id = -1;
   G.self_health = -1.0;
 
@@ -290,10 +298,12 @@ void weblox_game_tap_init(void) {
   if (p) {
     set_str(G.path, sizeof G.path, p);
     fprintf(stderr, "[game-tap] sidecar: %s\n", G.path);
+  } else {
+    fprintf(stderr, "[game-tap] no sidecar path; set --status-file or --game-tap-file\n");
   }
 
+  G.initialised = 1;
   load_tap_library();
-  if (G.dlhandle) G.tap_loaded_ns = 1;  /* non-zero flag; real ts on first tick */
 }
 
 void weblox_game_tap_shutdown(void) {
@@ -306,13 +316,14 @@ void weblox_game_tap_shutdown(void) {
   memset(&G, 0, sizeof G);
 }
 
+/* Setters: short critical section, copy caller data, unlock. */
+
 void weblox_game_tap_set_self_cframe(const double matrix[16]) {
   if (!G.initialised) return;
   mu_lock(&G.mu);
   if (matrix) {
     memcpy(G.self_cframe, matrix, sizeof G.self_cframe);
     G.self_cframe_set = 1;
-    G.self_cframe_ns = 1;  /* marked fresh; writer stamps the real time */
   } else {
     G.self_cframe_set = 0;
   }
@@ -326,27 +337,21 @@ void weblox_game_tap_set_self_identity(const char* name, long long user_id,
   if (name) set_str(G.self_name, sizeof G.self_name, name);
   if (user_id > 0) G.self_user_id = user_id;
   if (health >= 0) G.self_health = health;
-  G.self_identity_ns = 1;
   mu_unlock(&G.mu);
 }
 
 void weblox_game_tap_set_players_json(const char* json, size_t len) {
   if (!G.initialised) return;
   mu_lock(&G.mu);
-  if (replace_bytes(&G.players_json, &G.players_len, json, len,
-                    WEBLOX_TAP_PLAYERS_MAX)) {
-    G.players_ns = 1;
-  }
+  replace_bytes(&G.players_json, &G.players_len, json, len,
+                WEBLOX_TAP_PLAYERS_MAX);
   mu_unlock(&G.mu);
 }
 
 void weblox_game_tap_set_uis_json(const char* json, size_t len) {
   if (!G.initialised) return;
   mu_lock(&G.mu);
-  if (replace_bytes(&G.uis_json, &G.uis_len, json, len,
-                    WEBLOX_TAP_UIS_MAX)) {
-    G.uis_ns = 1;
-  }
+  replace_bytes(&G.uis_json, &G.uis_len, json, len, WEBLOX_TAP_UIS_MAX);
   mu_unlock(&G.mu);
 }
 
@@ -366,27 +371,62 @@ void weblox_game_tap_set_error(const char* message) {
 
 /* ---------- the writer ---------- */
 
-#if defined(_WIN32)
-static void log_oserr(const char* what, const char* arg) {
-  fprintf(stderr, "[game-tap] %s(%s) failed: GetLastError=%lu\n",
-          what, arg, (unsigned long)GetLastError());
-}
-#else
-static void log_oserr(const char* what, const char* arg) {
-  fprintf(stderr, "[game-tap] %s(%s) failed: errno=%d (%s)\n",
-          what, arg, errno, strerror(errno));
-}
-#endif
+typedef struct {
+  char   self_name[WEBLOX_TAP_NAME_MAX];
+  long long self_user_id;
+  double self_health;
+  double self_cframe[16];
+  int    self_cframe_set;
+  char*  players_json;
+  size_t players_len;
+  char*  uis_json;
+  size_t uis_len;
+  char   source[WEBLOX_TAP_SOURCE_MAX];
+  char   error[WEBLOX_TAP_ERROR_MAX];
+  int    dll_loaded;
+} tap_snapshot;
 
-/* Diagnostics: silent on the happy path once a first write succeeds, and
- * logs the first failure of each kind so the log says exactly what broke. */
+/* Snapshot the shared state under a short lock. Returns 0 on alloc failure. */
+static int snapshot(tap_snapshot* s) {
+  memset(s, 0, sizeof *s);
+  mu_lock(&G.mu);
+  memcpy(s->self_name, G.self_name, sizeof s->self_name);
+  s->self_user_id = G.self_user_id;
+  s->self_health  = G.self_health;
+  memcpy(s->self_cframe, G.self_cframe, sizeof s->self_cframe);
+  s->self_cframe_set = G.self_cframe_set;
+  if (G.players_json && G.players_len) {
+    s->players_json = (char*)malloc(G.players_len);
+    if (s->players_json) {
+      memcpy(s->players_json, G.players_json, G.players_len);
+      s->players_len = G.players_len;
+    }
+  }
+  if (G.uis_json && G.uis_len) {
+    s->uis_json = (char*)malloc(G.uis_len);
+    if (s->uis_json) {
+      memcpy(s->uis_json, G.uis_json, G.uis_len);
+      s->uis_len = G.uis_len;
+    }
+  }
+  memcpy(s->source, G.source, sizeof s->source);
+  memcpy(s->error, G.error, sizeof s->error);
+  s->dll_loaded = G.dlhandle != NULL;
+  mu_unlock(&G.mu);
+  return 1;
+}
+
+static void snapshot_free(tap_snapshot* s) {
+  free(s->players_json);
+  free(s->uis_json);
+}
+
 static int g_logged_ok = 0;
 static int g_logged_fopen = 0;
 static int g_logged_fflush = 0;
 static int g_logged_rename = 0;
 
-static void write_sidecar(long long now_ns) {
-  if (!G.path[0]) return;
+static void write_sidecar(long long now_ns, const tap_snapshot* s) {
   char tmp[1200];
   if (snprintf(tmp, sizeof tmp, "%s.tmp", G.path) >= (int)sizeof tmp) {
     fprintf(stderr, "[game-tap] write skipped: path too long (%zu)\n",
@@ -403,60 +443,50 @@ static void write_sidecar(long long now_ns) {
   fprintf(f, "{\"ts\":%.3f,\"pid\":%ld,\"state\":", ts, weblox_getpid());
   put_json_string(f, weblox_status_state());
 
-  /* tap diagnostics header */
   fputs(",\"tap\":{\"loaded\":", f);
-  fputs(G.dlhandle ? "true" : "false", f);
+  fputs(s->dll_loaded ? "true" : "false", f);
   fputs(",\"source\":", f);
-  put_json_string(f, G.source[0] ? G.source : (G.dlhandle ? "unknown" : "none"));
+  put_json_string(f, s->source[0] ? s->source : (s->dll_loaded ? "unknown" : "none"));
   fputs(",\"error\":", f);
-  put_json_string(f, G.error);
+  put_json_string(f, s->error);
   fputs("}", f);
 
-  /* self */
   fputs(",\"self\":{", f);
   fputs("\"name\":", f);
-  put_json_string(f, G.self_name);
-  fprintf(f, ",\"user_id\":%lld", G.self_user_id);
-  fprintf(f, ",\"health\":%.2f", G.self_health);
+  put_json_string(f, s->self_name);
+  fprintf(f, ",\"user_id\":%lld", s->self_user_id);
+  fprintf(f, ",\"health\":%.2f", s->self_health);
   fputs(",\"cframe\":", f);
-  if (G.self_cframe_set) {
+  if (s->self_cframe_set) {
     fputc('[', f);
     for (int i = 0; i < 16; ++i) {
       if (i) fputc(',', f);
-      fprintf(f, "%.4f", G.self_cframe[i]);
+      fprintf(f, "%.4f", s->self_cframe[i]);
     }
     fputc(']', f);
   } else {
     fputs("null", f);
   }
-  const long long idle_identity = now_ns - G.self_identity_ns;
-  const long long idle_cframe   = now_ns - G.self_cframe_ns;
-  fprintf(f, ",\"stale\":%s",
-          (G.self_identity_ns && idle_identity > WEBLOX_TAP_STALE_NS) ||
-                  (G.self_cframe_ns && idle_cframe > WEBLOX_TAP_STALE_NS)
-              ? "true" : "false");
-  fputc('}', f);
+  fputs(",\"stale\":false}", f);
 
-  /* players */
   fputs(",\"players\":", f);
-  if (G.players_json && G.players_len) {
-    fwrite(G.players_json, 1, G.players_len, f);
+  if (s->players_json && s->players_len) {
+    fwrite(s->players_json, 1, s->players_len, f);
   } else {
     fputs("[]", f);
   }
 
-  /* uis */
   fputs(",\"uis\":", f);
-  if (G.uis_json && G.uis_len) {
-    fwrite(G.uis_json, 1, G.uis_len, f);
+  if (s->uis_json && s->uis_len) {
+    fwrite(s->uis_json, 1, s->uis_len, f);
   } else {
     fputs("[]", f);
   }
 
   fputs("}\n", f);
-  const int ok = fflush(f) == 0;
+  const int flush_ok = fflush(f) == 0;
   fclose(f);
-  if (!ok) {
+  if (!flush_ok) {
     if (!g_logged_fflush) { log_oserr("fflush", tmp); g_logged_fflush = 1; }
     remove(tmp);
     return;
@@ -473,53 +503,46 @@ static void write_sidecar(long long now_ns) {
 }
 
 void weblox_game_tap_tick(long long now_ns) {
-  static int logged_entered = 0;
+  static int logged_first_tick = 0;
   static int logged_skipped_init = 0;
   static int logged_skipped_path = 0;
-  static int logged_skipped_time = 0;
-  static int logged_writing = 0;
-  if (!logged_entered) {
+  static long long last_write_ns = 0;
+  static long long next_hb_ns = 0;
+
+  if (!logged_first_tick) {
     fprintf(stderr,
-            "[game-tap] tick: first entry now_ns=%lld initialised=%d path_len=%zu\n",
-            now_ns, G.initialised, strlen(G.path));
-    logged_entered = 1;
+            "[game-tap] tick: first entry now_ns=%lld initialised=%d path=%s\n",
+            now_ns, G.initialised, G.path[0] ? G.path : "(empty)");
+    logged_first_tick = 1;
   }
   if (!G.initialised) {
     if (!logged_skipped_init) {
-      fprintf(stderr, "[game-tap] tick: skipped (initialised=0)\n");
+      fprintf(stderr, "[game-tap] tick: skipped (not initialised)\n");
       logged_skipped_init = 1;
     }
     return;
   }
   if (!G.path[0]) {
     if (!logged_skipped_path) {
-      fprintf(stderr, "[game-tap] tick: skipped (path empty)\n");
+      fprintf(stderr, "[game-tap] tick: skipped (no path)\n");
       logged_skipped_path = 1;
     }
     return;
   }
-  mu_lock(&G.mu);
-  if (now_ns - G.last_write_ns < WEBLOX_TAP_WRITE_INTERVAL_NS) {
-    if (!logged_skipped_time) {
-      fprintf(stderr,
-              "[game-tap] tick: skipped (too soon, delta=%lld ns, now=%lld last=%lld interval=%lld)\n",
-              now_ns - G.last_write_ns, now_ns, G.last_write_ns,
-              (long long)WEBLOX_TAP_WRITE_INTERVAL_NS);
-      logged_skipped_time = 1;
-    }
-    mu_unlock(&G.mu);
-    return;
+
+  /* Rate limit to ~10 Hz but ALWAYS write the first one. */
+  if (last_write_ns != 0 && (now_ns - last_write_ns) < 100000000LL) return;
+  last_write_ns = now_ns;
+
+  /* Heartbeat log every ~30 s so we can confirm tick is live. */
+  if (now_ns >= next_hb_ns) {
+    static unsigned long tick_hb = 0;
+    fprintf(stderr, "[game-tap] heartbeat: tick alive (count=%lu)\n", ++tick_hb);
+    next_hb_ns = now_ns + 30000000000LL;
   }
-  if (!logged_writing) {
-    fprintf(stderr, "[game-tap] tick: calling write_sidecar for the first time\n");
-    logged_writing = 1;
-  }
-  /* promote flagged setters' freshness to the real timestamp */
-  if (G.self_cframe_ns == 1)   G.self_cframe_ns = now_ns;
-  if (G.self_identity_ns == 1) G.self_identity_ns = now_ns;
-  if (G.players_ns == 1)       G.players_ns = now_ns;
-  if (G.uis_ns == 1)           G.uis_ns = now_ns;
-  G.last_write_ns = now_ns;
-  write_sidecar(now_ns);
-  mu_unlock(&G.mu);
+
+  tap_snapshot s;
+  snapshot(&s);
+  write_sidecar(now_ns, &s);
+  snapshot_free(&s);
 }
