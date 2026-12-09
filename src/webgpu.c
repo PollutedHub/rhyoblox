@@ -1853,6 +1853,8 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     wgpuQueueSubmit(q, count, list);
 #endif
     if (count) ++g_submits;
+    /* Frame boundary: publish the frame's accumulated UI rects. */
+    weblox_game_tap_observe_frame_end();
     return 0;
   }
   if (!strcmp(n, "QueueWriteBuffer")) {
@@ -2124,6 +2126,9 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
     if (p) wgpuRenderPassEncoderSetScissorRect(p, a1, a2, (u32)args[3],
                                               (u32)args[4]);
+    /* UI rect tap: record for the frame's uis[] publication. */
+    weblox_game_tap_observe_ui_rect((unsigned)a1, (unsigned)a2,
+                                    (unsigned)args[3], (unsigned)args[4]);
     return 0;
   }
   if (!strcmp(n, "RenderPassEncoderSetStencilReference")) {

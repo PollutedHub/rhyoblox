@@ -578,7 +578,9 @@ typedef struct {
   int    frames_seen;
   int    frames_moving;
   long long last_seen_ns;
+  long long last_moved_ns;
   int    in_use;
+  int    confirmed;        /* once moving enough, stays published for stickiness */
 } entity_track;
 
 static entity_track tracks[WEBLOX_TAP_TRACKS];
@@ -645,12 +647,28 @@ static void publish_entities(long long now_ns) {
   for (int i = 0; i < WEBLOX_TAP_TRACKS && published < 32; i++) {
     entity_track* t = &tracks[i];
     if (!t->in_use) continue;
-    if (now_ns - t->last_seen_ns > WEBLOX_TAP_TRACK_WINDOW_NS * 2) {
+    /* Evict tracks not seen for 5 s. Keeps stationary players around long
+     * enough to remain visible when they stop running. */
+    if (now_ns - t->last_seen_ns > 5000000000LL) {
       t->in_use = 0;
       continue;
     }
-    if (t->frames_seen < 3) continue;
-    if (t->frames_moving * 2 < t->frames_seen) continue;  /* < 50% moving */
+    /* Promote a track to "confirmed" once it has shown >=3 seen AND >50%
+     * moving in a window. Once confirmed it stays published as long as it
+     * keeps appearing and moved at least once in the last 3 seconds. */
+    if (!t->confirmed) {
+      if (t->frames_seen >= 3 && t->frames_moving * 2 > t->frames_seen) {
+        t->confirmed = 1;
+      } else {
+        continue;
+      }
+    } else {
+      /* Confirmed track: drop if it hasn't moved in 3 s (idled out for good). */
+      if (now_ns - t->last_moved_ns > 3000000000LL) {
+        t->confirmed = 0;
+        continue;
+      }
+    }
 
     double dx = t->x - cam_x, dy = t->y - cam_y, dz = t->z - cam_z;
     double dist = sqrt(dx*dx + dy*dy + dz*dz);
@@ -666,7 +684,8 @@ static void publish_entities(long long now_ns) {
     first = 0;
     published++;
 
-    /* Reset the frame counters for next window. */
+    /* Reset the per-window frame counters. last_moved_ns is kept so the
+     * stickiness check above still works. */
     t->frames_seen = 0;
     t->frames_moving = 0;
   }
@@ -695,11 +714,81 @@ static void observe_entity_matrix(const float m[16], long long now_ns) {
   double dx = x - t->prev_x, dy = y - t->prev_y, dz = z - t->prev_z;
   if (dx*dx + dy*dy + dz*dz > 0.01) {  /* > 0.1 stud of movement */
     t->frames_moving++;
+    t->last_moved_ns = now_ns;
   }
   t->prev_x = t->x;
   t->prev_y = t->y;
   t->prev_z = t->z;
   t->x = x; t->y = y; t->z = z;
+}
+
+/* ---------- UI rect tap ----------
+ *
+ * The engine confines each visible UI element's draw with a scissor rect,
+ * so the stream of SetScissorRect calls across a frame is a decent proxy
+ * for the on-screen UI layout. We dedupe by rect identity (x,y,w,h) within
+ * the current frame and publish the full list on frame end.
+ */
+#define WEBLOX_TAP_UI_RECTS 128
+
+typedef struct {
+  unsigned x, y, w, h;
+} ui_rect;
+
+static ui_rect  g_ui_rects[WEBLOX_TAP_UI_RECTS];
+static int      g_ui_rect_count;
+static int      g_logged_ui = 0;
+
+void weblox_game_tap_observe_ui_rect(unsigned x, unsigned y,
+                                     unsigned w, unsigned h) {
+  if (!G.initialised) return;
+  /* Skip no-ops and giant full-screen rects (those are world passes). */
+  if (w == 0 || h == 0) return;
+  if (w > 4000 && h > 2000) return;
+  /* Dedupe against this frame's existing rects. */
+  for (int i = 0; i < g_ui_rect_count; i++) {
+    if (g_ui_rects[i].x == x && g_ui_rects[i].y == y &&
+        g_ui_rects[i].w == w && g_ui_rects[i].h == h) return;
+  }
+  if (g_ui_rect_count >= WEBLOX_TAP_UI_RECTS) return;
+  g_ui_rects[g_ui_rect_count].x = x;
+  g_ui_rects[g_ui_rect_count].y = y;
+  g_ui_rects[g_ui_rect_count].w = w;
+  g_ui_rects[g_ui_rect_count].h = h;
+  g_ui_rect_count++;
+}
+
+void weblox_game_tap_observe_frame_end(void) {
+  if (!G.initialised) return;
+  if (g_ui_rect_count == 0) return;
+
+  char buf[WEBLOX_TAP_UIS_MAX];
+  size_t n = 0;
+  int w = snprintf(buf + n, sizeof buf - n, "[");
+  if (w > 0) n += (size_t)w;
+  int first = 1;
+  int published = 0;
+  for (int i = 0; i < g_ui_rect_count; i++) {
+    ui_rect* r = &g_ui_rects[i];
+    w = snprintf(buf + n, sizeof buf - n,
+                 "%s{\"name\":\"rect_%d\",\"class\":\"UI\",\"visible\":true,"
+                 "\"abs_x\":%u,\"abs_y\":%u,\"abs_w\":%u,\"abs_h\":%u,"
+                 "\"text\":\"\"}",
+                 first ? "" : ",", i, r->x, r->y, r->w, r->h);
+    if (w <= 0 || n + (size_t)w >= sizeof buf) break;
+    n += (size_t)w;
+    first = 0;
+    published++;
+  }
+  w = snprintf(buf + n, sizeof buf - n, "]");
+  if (w > 0) n += (size_t)w;
+
+  if (!g_logged_ui && published > 0) {
+    fprintf(stderr, "[game-tap] ui rects: %d this frame\n", published);
+    g_logged_ui = 1;
+  }
+  weblox_game_tap_set_uis_json(buf, n);
+  g_ui_rect_count = 0;
 }
 
 void weblox_game_tap_observe_gpu_upload(unsigned offset, const void* data,

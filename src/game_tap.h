@@ -66,6 +66,16 @@ void weblox_game_tap_set_error(const char* message);
 void weblox_game_tap_observe_gpu_upload(unsigned offset,
                                         const void* data, size_t len);
 
+/* UI rect tap: called from src/webgpu.c on every RenderPassEncoderSetScissorRect
+ * dispatch. Each visible UI element typically gets its own scissor rect, so
+ * these are the on-screen UI bounds published as uis[]. */
+void weblox_game_tap_observe_ui_rect(unsigned x, unsigned y,
+                                     unsigned w, unsigned h);
+
+/* Frame boundary: called once per CommandEncoderFinish or QueueSubmit so the
+ * UI tap can publish the frame's rects and clear its buffer. */
+void weblox_game_tap_observe_frame_end(void);
+
 #ifdef __cplusplus
 }
 #endif
