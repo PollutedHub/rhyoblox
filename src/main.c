@@ -1,6 +1,12 @@
 // C11 entry point.  The generated engine is plain C, so this host speaks its
 // ABI directly: no extern "C" wrappers, no C++ runtime, no compatibility hacks.
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+#if defined(WEBLOX_IOS)
+#include <os/proc.h>
+#endif
 #include "host.h"
 
 #include "asm_const.h"
@@ -159,6 +165,18 @@ static void health_memory(double* ws_gb, double* commit_gb, double* sys_free_gb)
   ms.dwLength = sizeof ms;
   if (GlobalMemoryStatusEx(&ms))
     *sys_free_gb = (double)ms.ullAvailPageFile / 1073741824.0;  /* commit left */
+#elif defined(__APPLE__)
+  /* iOS kills an app by its footprint, and os_proc_available_memory() is how
+   * much it may still grow before that happens. */
+  task_vm_info_data_t vm;
+  mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n) == KERN_SUCCESS) {
+    *ws_gb = (double)vm.phys_footprint / 1073741824.0;
+    *commit_gb = (double)vm.resident_size / 1073741824.0;
+  }
+#if defined(WEBLOX_IOS)
+  *sys_free_gb = (double)os_proc_available_memory() / 1073741824.0;
+#endif
 #else
   FILE* f = fopen("/proc/self/statm", "r");
   if (f) {
@@ -253,9 +271,14 @@ static void health_print(long long now, long long t0) {
           (double)g_health_gap_max_ns / 1e6, g_health_hitches,
           g_health_freezes, live, released, unreleased, ws, commit, sys_free,
           ok, failed, retries, active, (long)g_trap_count, threads);
+#if defined(WEBLOX_IOS)
+  if (sys_free >= 0.0 && sys_free < 0.5)
+    fprintf(stderr, "[health] WARNING: iOS will close the app after %.2f GB more\n", sys_free);
+#else
   if (sys_free >= 0.0 && sys_free < 1.0)
     fprintf(stderr, "[health] WARNING: Windows has %.2f GB of commit left; "
                     "allocations will start failing\n", sys_free);
+#endif
   weblox_wt_net_report();
   g_health_gap_max_ns = 0;
   g_health_frames = g_health_hitches = g_health_freezes = 0;
