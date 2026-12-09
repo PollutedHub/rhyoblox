@@ -98,7 +98,10 @@ jobs:
           # iPhones: Homebrew clang with the Xcode iPhoneOS SDK as sysroot.
           # The objects are linked into rhyoblox.framework (a dylib), so the
           # same -fPIC as Android.
-          - os: macos-15
+          # Intel Mac: Xcode cross-compiles for iPhone the same, it has 14 GB
+          # (arm64 runners have 7 GB) and arm64 Macs had no capacity (run
+          # 48327603229: "not acquired by Runner of type hosted")
+          - os: macos-15-intel
             platform: ios-arm64
     defaults:
       run:
