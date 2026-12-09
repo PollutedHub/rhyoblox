@@ -130,6 +130,17 @@ if(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
   else()
     message(FATAL_ERROR "unknown WEBLOX_PLATFORM ${WEBLOX_PLATFORM}")
   endif()
+  # Phones: WC_0.c (227 MB of generated C, twice the next TU) is compiled at
+  # O1 and the rest at O3 (build-engine.yml wc0_opt=O1): at O3 for arm64 it
+  # took the 16 GB GitHub runner down twice (runs 48283114939, 48293009733).
+  # The asset then carries the "-wc0o1" suffix.
+  if(ANDROID OR IOS)
+    set(_variant_default "-wc0o1")
+  else()
+    set(_variant_default "")
+  endif()
+  set(WEBLOX_ENGINE_VARIANT "${_variant_default}" CACHE STRING
+      "engine asset name suffix (build-engine.yml wc0_opt variant)")
   set(ENGINE_O0_SHA ${PIN_ENGINE_${_engine_pin}_STATIC_O0_SHA256})
   set(ENGINE_O1_SHA ${PIN_ENGINE_${_engine_pin}_STATIC_O1_SHA256})
   set(ENGINE_O2_SHA ${PIN_ENGINE_${_engine_pin}_STATIC_O2_SHA256})
@@ -161,7 +172,7 @@ if(WEBLOX_ENGINE_LINKAGE STREQUAL "static")
           "${WEBLOX_PLATFORM}; using ${candidate_tag}")
       endif()
       set(ENGINE_OPT_TAG ${candidate_tag})
-      set(BUNDLE engine-${WEBLOX_PLATFORM}-static-${candidate_tag}.tar.zst)
+      set(BUNDLE engine-${WEBLOX_PLATFORM}-static-${candidate_tag}${WEBLOX_ENGINE_VARIANT}.tar.zst)
       set(BUNDLE_SHA ${candidate_sha})
       break()
     endif()
