@@ -2,6 +2,55 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Android (arm64 phones) build (2026-12-09)
+
+What the page does on Android, read from the pinned `WasmPlayer.js`
+(`mirror/files/`): `Re()` tests `navigator.userAgent` for `Android`; then the
+engine gets `set_pretend_platform("mobile")` instead of `"desktop"`, the flag
+set is `AndroidWebClientApp` (`Ct[$e()]`, hostOS 4) instead of `WebClientApp`,
+host info reports `hostOS` 4 / `mobile` true, and the effective pixel ratio
+is `min(devicePixelRatio, 1.31) * renderScale` (`he ? 1.31 : Infinity`). The
+Android build (`__ANDROID__`) reports the same: Chrome-on-Android UA, flag
+set URL `.../v2/settings/application/AndroidWebClientApp`, `mobile`,
+`is_mobile_browser`/`is_touch_mobile`/`is_touch_screen_device` 1,
+`has_keyboard`/`has_mouse` 0, and a canvas of CSS size (window pixels /
+density) times that ratio, so a 2400x1080 phone at density 2.75 renders about
+1143x514 and the compositor scales it. Whether the AndroidWebClientApp
+endpoint answers like WebClientApp: unknown until a phone runs it (the host
+falls back to the stub settings when the fetch fails).
+
+Shape: `librhyoblox.so` (host + engine, `SDL_main`), `libSDL3.so` (shared:
+SDL's Java activity calls it by JNI name, which a static link drops) and
+native-dawn's `libwebgpu_dawn.so`. native-dawn v0.1.6 publishes
+`native-dawn-v0.1.6-android-arm64.tar.gz` (4,385,867 B, sha256 `71f67b5d...`,
+`build.json` target `android-arm64`, the pinned Dawn commit); the library
+needs only liblog/libandroid/libdl/libm/libc and has the Vulkan backend and
+`WGPUSurfaceSourceAndroidNativeWindow`. There is no GLES context on Android:
+an Android window takes one GPU producer and Dawn's Vulkan swapchain is it.
+Android destroys the window's surface whenever the app leaves the screen;
+`webgpu_surface_lost`/`webgpu_surface_replace` stop presenting and configure
+a new surface from the engine's last `SurfaceConfigure` (the engine keeps
+its handle to the first one).
+
+Build: NDK clang `--target=aarch64-linux-android29`, engine objects `-fPIC`
+(they go into a shared library). The engine archive is this fork's
+(`build-engine.yml platforms=android-arm64`), so `WEBLOX_ASSET_REPO`
+defaults to `PollutedHub/rhyoblox` for Android. This fork's
+`version-aef21dbbee1e453e-RobloxWebClient` Release held only
+`generated-c.tar.zst` (70,795,171 B, published by its own `generate-c` run on
+2026-12-09) and no `simde-v0.8.2.tar.gz`, so the first android run
+(48279873205) failed at "SIMDE download failed"; the workflow now falls back
+to upstream's copy, which hashes to `SIMDE_SHA256`. OpenSSL 3.5.4 static for
+android-arm64 (`tools/android/build-openssl.sh`) built in 84 s on a 4-core
+container. Under the NDK toolchain CMake re-roots `find_path` into the
+sysroot, so the downloaded Dawn headers were "not found" until the search
+used `NO_CMAKE_FIND_ROOT_PATH`; nested dependency builds (zlib, nghttp3,
+ngtcp2) need the toolchain file passed on or they build for the build machine.
+The process starts in `/`; `WEBLOX_WORKDIR` moves it to the app's folder,
+because `WC_ROOT` and `data/...` are relative. There is no CA bundle file:
+`SSL_CERT_DIR` and curl's CA path are `/system/etc/security/cacerts`.
+Not yet run on a phone.
+
 ### The launcher's loading screen inside the client window (2026-12-09)
 
 Before the engine's first frame the window is black, and the page's own

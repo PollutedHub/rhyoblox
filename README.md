@@ -20,6 +20,20 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
+Android (arm64-v8a phones), cross-compiled with the NDK; this is what
+`.github/workflows/release-android.yml` runs:
+
+```sh
+ssl=$(tools/android/build-openssl.sh "$NDK" /tmp/openssl | tail -1)
+cmake -G Ninja -S . -B build-android -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+  -DWEBLOX_USE_SYSTEM_DEPS=OFF -DWEBLOX_REQUIRE_WEBTRANSPORT=ON \
+  -DOPENSSL_USE_STATIC_LIBS=ON -DOPENSSL_INCLUDE_DIR="$ssl/include" \
+  -DOPENSSL_CRYPTO_LIBRARY="$ssl/lib/libcrypto.a" -DOPENSSL_SSL_LIBRARY="$ssl/lib/libssl.a"
+cmake --build build-android --target rhyoblox   # librhyoblox.so
+```
+
 CMake reads `deps/pins.env`, downloads the pinned engine bundle and `WC.h` from
 the Release named by `WASM_VERSION`, verifies SHA-256, and generates the import
 stubs from `WC.h`.  All three `host-smoke` legs use the default O3; the macOS
@@ -216,6 +230,11 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- Android (arm64): `librhyoblox.so` + `libSDL3.so` + native-dawn's Android
+  Dawn, published as `rhyoblox-android-arm64.zip` on the `android-latest`
+  release (`release-android.yml`); reports itself the way Chrome on Android
+  does (mobile platform, `AndroidWebClientApp` flags, 1.31 pixel-ratio cap).
+  The Rhyolite Android app installs and launches it. See FINDINGS, "Android".
 - Main thread now starts with canBlock=0 as Chrome does (suspected cause of
   `RSL - panic: 4472ae0-Event,10`), 1 ms Windows timer tick, and a default
   `[freeze]` line explaining missing frames (2026-12-09).
