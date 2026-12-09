@@ -29,4 +29,10 @@ if(WEBLOX_BUILD_TAP_DLL)
     find_package(Threads REQUIRED)
     target_link_libraries(rhyoblox_tap PRIVATE Threads::Threads)
   endif()
+  # Install alongside rhyoblox.exe so the release packaging picks it up
+  # from stage/bin/ with no extra copy step. On Windows a SHARED library's
+  # .dll is a RUNTIME artifact; on Unix the .so goes to LIBRARY.
+  install(TARGETS rhyoblox_tap
+          RUNTIME DESTINATION bin
+          LIBRARY DESTINATION bin)
 endif()

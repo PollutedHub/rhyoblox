@@ -61,6 +61,7 @@ jobs:
             -DWEBLOX_USE_SYSTEM_DEPS=OFF \
             -DWEBLOX_SDL3_CONSOLE=OFF \
             -DWEBLOX_REQUIRE_WEBTRANSPORT=ON \
+            -DWEBLOX_BUILD_TAP_DLL=ON \
             -DCMAKE_INSTALL_PREFIX="$PWD/stage"
 
       - name: Build
@@ -109,6 +110,13 @@ jobs:
           cp stage/bin/webgpu_dawn.dll \
              stage/bin/dxcompiler.dll \
              stage/bin/dxil.dll \
+             dist/rhyoblox-windows-x64/ 2>/dev/null || true
+
+          # Game-state tap library (reads live Roblox state out of the wasm
+          # instance and publishes it through the --game-tap-file sidecar,
+          # which Rhyolite's Logs window reads). The host loads this
+          # automatically when it's in the same directory as rhyoblox.exe.
+          cp stage/bin/rhyoblox_tap.dll \
              dist/rhyoblox-windows-x64/ 2>/dev/null || true
 
           # VC++ runtime (ship with the bundle so it runs on clean Windows)
