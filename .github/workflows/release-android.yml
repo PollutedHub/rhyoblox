@@ -116,7 +116,8 @@ jobs:
           # the symbol tables of ~100k generated functions are most of the
           # file; the dynamic table (SDL_main, the JNI entry points) stays
           "$strip" --strip-unneeded "$out"/lib/*.so
-          "$readelf" --dyn-syms "$out/lib/librhyoblox.so" | grep -q ' SDL_main$' \
+          "$readelf" --dyn-syms "$out/lib/librhyoblox.so" > "$RUNNER_TEMP/dynsyms.txt"
+          grep -q ' SDL_main$' "$RUNNER_TEMP/dynsyms.txt" \
             || { echo "librhyoblox.so does not export SDL_main" >&2; exit 1; }
           "$readelf" -d "$out/lib/librhyoblox.so" | grep NEEDED
           cp data/meta.json "$out/data/meta.json"

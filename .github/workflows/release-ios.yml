@@ -113,7 +113,9 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string FMWK" "$pl" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :CFBundleSupportedPlatforms array" -c "Add :CFBundleSupportedPlatforms:0 string iPhoneOS" "$pl" 2>/dev/null || true
           plutil -p "$pl"
-          nm -gU "$out/rhyoblox.framework/rhyoblox" | grep -q ' _rhyoblox_ios_run$' \
+          # (to a file: grep -q closing the pipe early fails nm under pipefail)
+          nm -gU "$out/rhyoblox.framework/rhyoblox" > "$RUNNER_TEMP/exports.txt"
+          grep -q ' _rhyoblox_ios_run$' "$RUNNER_TEMP/exports.txt" \
             || { echo "rhyoblox.framework does not export rhyoblox_ios_run" >&2; exit 1; }
           otool -L "$out/rhyoblox.framework/rhyoblox" | head -30
           cp data/meta.json "$out/data/meta.json"
