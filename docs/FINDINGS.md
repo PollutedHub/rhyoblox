@@ -2,6 +2,44 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### iPhone (iOS arm64) build (2026-12-09)
+
+Shape: `rhyoblox.framework` (host + engine + SDL3 static + Dawn static +
+OpenSSL/ngtcp2/nghttp3 + curl with Secure Transport) on the `ios-latest`
+release, embedded in the Rhyolite iOS app's IPA by its workflow: iOS runs
+only signed code shipped inside the app, so unlike Android it cannot be
+downloaded later. The app (UIKit, owns UIApplicationMain) `dlopen`s the
+framework and calls `rhyoblox_ios_run` on the main thread after setting the
+launch environment; `SDL_MAIN_HANDLED` + `SDL_SetMainReady` keep SDL from
+taking the app over. One game per app (iOS gives an app one process and the
+host's globals are per process), and the app exits when the game ends.
+
+What the page does on an iPhone (pinned `WasmPlayer.js`): `De()` gives
+hostOS 3 for `iPhone|iPad|iPod`, the flag set is `iOSWebClientApp`, and
+`set_pretend_platform` is `"desktop"` because `Re()` only tests for
+`Android`; `isMobileDevice` is true (`/Mobi/` matches Safari's `Mobile/`), so
+the 1.31 pixel-ratio cap applies. The iOS build reports exactly that, with a
+Safari UA; `WEBLOX_PRETEND_PLATFORM` overrides the platform for testing.
+Whether the engine shows touch controls under "desktop" on an iPhone:
+unknown until a phone runs it.
+
+native-dawn v0.1.6 has no iOS asset (`ios-arm64`, `ios-arm64-simulator`,
+`ios` all 404 on 2026-12-09), so `build-dawn-ios.yml` builds the pinned Dawn
+commit with Dawn's CMake (`DAWN_FETCH_DEPENDENCIES`, Metal only,
+`DAWN_BUILD_MONOLITHIC_LIBRARY=STATIC`) on `macos-15`. The engine archive is
+`build-engine.yml platforms=ios-arm64` (Homebrew clang,
+`--target=arm64-apple-ios15.0`, the Xcode iPhoneOS SDK as sysroot, `-fPIC`);
+the framework links it with ld64.lld like the macOS executable.
+
+Memory: a sideloaded app has no extended-virtual-addressing entitlement, so
+the iOS host does not use WABT's 8 GiB guard reservation. It maps the page's
+`FIntWasmMemoryPages` (32768 = 2 GiB, the browser's initial = maximum) and
+keeps as much PROT_NONE guard behind it as `mmap` allows (8, 6, 4, 3 GiB
+tried in turn). There is no Metal work from the background on iOS: presents
+stop on `WILL_ENTER_BACKGROUND` and resume on `DID_ENTER_FOREGROUND` (same
+layer). OpenSSL gets the CA list from the app (`SSL_CERT_FILE`, curl.se's
+`cacert.pem` packed with the framework). Not yet run on a phone.
+
 ### Android (arm64 phones) build (2026-12-09)
 
 What the page does on Android, read from the pinned `WasmPlayer.js`

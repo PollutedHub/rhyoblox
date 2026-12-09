@@ -230,6 +230,10 @@ See [`docs/FINDINGS.md`](docs/FINDINGS.md) for the running log of measured
 findings. Newest entries are first. Add new findings there (with a one-liner
 here if it needs to be visible from the README).
 
+- iPhone (arm64): `rhyoblox.framework` on the `ios-latest` release
+  (`release-ios.yml`, Dawn from `build-dawn-ios.yml`), embedded in the
+  Rhyolite iOS app; one game per app, 2 GiB guest without guard reservation,
+  reports itself as Safari on an iPhone. See FINDINGS, "iPhone".
 - Android (arm64): `librhyoblox.so` + `libSDL3.so` + native-dawn's Android
   Dawn, published as `rhyoblox-android-arm64.zip` on the `android-latest`
   release (`release-android.yml`); reports itself the way Chrome on Android
