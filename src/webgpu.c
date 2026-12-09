@@ -36,6 +36,7 @@
 #include "webgpu.h"
 #include "window.h"
 #include "status.h"
+#include "game_tap.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -1860,8 +1861,12 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     if (!q || !b) { gpu_log_once("QueueWriteBuffer (bad handle)"); return 0; }
     /* WebClient.js v_: (queue, buffer, bufferOffset, dataPtr, size). */
     const void* src = guest_ptr(a3, (size_t)args[4]);
-    if (src)
+    if (src) {
       wgpuQueueWriteBuffer(q, b, args[2], src, (size_t)args[4]);
+      /* Camera CFrame tap: inspect each upload for a view matrix. */
+      weblox_game_tap_observe_gpu_upload((unsigned)args[2], src,
+                                         (size_t)args[4]);
+    }
     return 0;
   }
   if (!strcmp(n, "QueueWriteTexture")) {

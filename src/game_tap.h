@@ -59,6 +59,13 @@ void weblox_game_tap_set_source(const char* source);
 /* Report an error from the tap library. Empty string clears it. */
 void weblox_game_tap_set_error(const char* message);
 
+/* Host-side GPU tap: called from src/webgpu.c on every wgpuQueueWriteBuffer
+ * dispatch. Picks out the view matrix and derives the camera world CFrame
+ * from it, publishing to self_cframe. No-op when offset != 0 or size < 64
+ * or the first 64 bytes don't look like a view matrix. */
+void weblox_game_tap_observe_gpu_upload(unsigned offset,
+                                        const void* data, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

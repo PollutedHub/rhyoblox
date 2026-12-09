@@ -77,70 +77,21 @@ static int js_append(char* out, size_t cap, size_t* n, const char* fmt, ...) {
 }
 
 static void push_once(double t) {
-  /* self identity from env, defaults otherwise */
+  (void)t;
+  /* self identity from the launcher's env (Rhyolite sets these per launch).
+   * The camera CFrame is taken by the host directly from the WebGPU view
+   * uniform — this library leaves self_cframe alone. */
   const char* name = getenv("WEBLOX_TAP_SELF_NAME");
   long long uid = (long long)env_long("WEBLOX_TAP_SELF_USERID", 0);
   HOST->set_self_identity(name && *name ? name : "WebClient",
-                          uid > 0 ? uid : -1, 100.0);
+                          uid > 0 ? uid : -1, -1.0);
 
-  /* self: drifting identity CFrame so the panel has life in it */
-  double m[16];
-  mk_cframe(m,
-            10.0 + 5.0 * (double)((int)(t * 1.0) % 20),
-            5.0,
-            -20.0 + 5.0 * (double)((int)(t * 0.5) % 20));
-  HOST->set_self_cframe(m);
-
-  /* players: three demo players so the tree shows the shape. Replace with
-   * real engine-decoded data in a per-version derived tap. */
-  {
-    char buf[4096];
-    size_t n = 0;
-    js_append(buf, sizeof buf, &n, "[");
-    const char* names[]  = { "PlayerOne", "PlayerTwo", "PlayerThree" };
-    const long  ids[]    = { 1001001,     2002002,     3003003      };
-    const char* teams[]  = { "#ff5a5a",   "#5a9fff",   "#8a8a8a"    };
-    const double hp[]    = { 100.0, 85.0, 50.0 };
-    for (int i = 0; i < 3; i++) {
-      double px = 20.0 + 10.0 * (double)((int)(t + i * 3) % 16);
-      double py = 5.0;
-      double pz = -30.0 + 10.0 * (double)((int)(t * 0.7 + i * 2) % 16);
-      double dist = (px - m[3]) * (px - m[3]) + (pz - m[11]) * (pz - m[11]);
-      double pm[16]; mk_cframe(pm, px, py, pz);
-      js_append(buf, sizeof buf, &n,
-          "%s{\"name\":\"%s\",\"user_id\":%ld,\"team\":\"%s\","
-          "\"health\":%.1f,\"distance\":%.1f,\"cframe\":[",
-          i ? "," : "", names[i], ids[i], teams[i], hp[i],
-          /* fake sqrt */ dist > 0 ? dist / 50.0 : 0.0);
-      for (int k = 0; k < 16; k++)
-        js_append(buf, sizeof buf, &n, "%s%.3f", k ? "," : "", pm[k]);
-      js_append(buf, sizeof buf, &n, "]}");
-    }
-    js_append(buf, sizeof buf, &n, "]");
-    HOST->set_players_json(buf, n);
-  }
-
-  /* uis: three demo ScreenGui children */
-  {
-    char buf[2048];
-    size_t n = 0;
-    js_append(buf, sizeof buf, &n, "[");
-    struct { const char* name; const char* cls; int x, y, w, h; const char* text; int visible; } uis[] = {
-      { "PlayerList", "Frame",     1400, 20,  200, 500, "",                      1 },
-      { "Chat",       "Frame",     20,   20,  480, 220, "",                      1 },
-      { "Dev tools",  "ScreenGui", 20,   700, 300, 40,  "FPS: 55  ping: 42ms",   (int)t % 10 < 5 },
-    };
-    for (int i = 0; i < 3; i++) {
-      js_append(buf, sizeof buf, &n,
-          "%s{\"name\":\"%s\",\"class\":\"%s\",\"visible\":%s,"
-          "\"abs_x\":%d,\"abs_y\":%d,\"abs_w\":%d,\"abs_h\":%d,\"text\":\"%s\"}",
-          i ? "," : "", uis[i].name, uis[i].cls,
-          uis[i].visible ? "true" : "false",
-          uis[i].x, uis[i].y, uis[i].w, uis[i].h, uis[i].text);
-    }
-    js_append(buf, sizeof buf, &n, "]");
-    HOST->set_uis_json(buf, n);
-  }
+  /* Players and UIs are left empty here: filling them requires reversing
+   * the engine's DataModel / UI batch layout in wasm memory, which is
+   * version-specific and not done in this skeleton. A real per-version tap
+   * replaces this file with decoders that walk the engine state. */
+  HOST->set_players_json("[]", 2);
+  HOST->set_uis_json("[]", 2);
 }
 
 #if defined(_WIN32)

@@ -23,6 +23,7 @@
 #include "status.h"
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -500,6 +501,126 @@ static void write_sidecar(long long now_ns, const tap_snapshot* s) {
     fprintf(stderr, "[game-tap] first sidecar write ok: %s\n", G.path);
     g_logged_ok = 1;
   }
+}
+
+/* ---------- GPU view-matrix tap ----------
+ *
+ * The engine uploads a per-frame uniform buffer whose first 64 bytes are the
+ * view matrix: an affine 4x4 in column-major order (WebGPU convention). The
+ * bottom row is [0,0,0,1] and the top-left 3x3 is orthonormal (a rotation).
+ * We sniff every QueueWriteBuffer at offset 0 that's >=64 bytes; if its first
+ * 64 bytes look like a view matrix AND the translation magnitude is in a
+ * reasonable world-camera range, we invert it and publish the result as the
+ * camera's world CFrame.
+ *
+ * Model matrices for individual draws ALSO match the orthonormal+bottom-row
+ * check, so we filter on consistency across frames: we only accept a
+ * candidate whose translation stays within ~500 studs of the previous
+ * accepted matrix for N=3 consecutive uploads. That picks out the slowly-
+ * moving camera buffer and ignores the thousands of distant-model uploads.
+ */
+
+static int is_view_matrix(const float m[16]) {
+  /* bottom row [0,0,0,1] in column-major (last element of each column) */
+  if (fabsf(m[3])  > 0.001f) return 0;
+  if (fabsf(m[7])  > 0.001f) return 0;
+  if (fabsf(m[11]) > 0.001f) return 0;
+  if (fabsf(m[15] - 1.0f) > 0.001f) return 0;
+  /* columns 0,1,2 unit length (orthonormal rotation) */
+  float l0 = sqrtf(m[0]*m[0]  + m[1]*m[1]  + m[2]*m[2]);
+  float l1 = sqrtf(m[4]*m[4]  + m[5]*m[5]  + m[6]*m[6]);
+  float l2 = sqrtf(m[8]*m[8]  + m[9]*m[9]  + m[10]*m[10]);
+  if (fabsf(l0 - 1.0f) > 0.02f) return 0;
+  if (fabsf(l1 - 1.0f) > 0.02f) return 0;
+  if (fabsf(l2 - 1.0f) > 0.02f) return 0;
+  return 1;
+}
+
+/* Invert a column-major view matrix (R + t, orthonormal R) into a row-major
+ * world-from-local 4x4. For an orthonormal R the inverse is
+ *   [ R^T  -R^T * t ]
+ *   [  0       1    ]  */
+static void invert_view_matrix(const float V[16], double out[16]) {
+  /* R^T column-major becomes row-major of the same bytes: V[c*4+r] with
+   * (c,r) in 0..2 maps to out[r*4+c] = V[r*4+c] (i and j swapped on access). */
+  for (int r = 0; r < 3; r++) {
+    for (int c = 0; c < 3; c++) {
+      out[r*4 + c] = (double)V[c*4 + r];  /* explicit transpose read */
+    }
+  }
+  const double tx = V[12], ty = V[13], tz = V[14];
+  out[3]  = -(out[0]*tx + out[1]*ty + out[2]*tz);
+  out[7]  = -(out[4]*tx + out[5]*ty + out[6]*tz);
+  out[11] = -(out[8]*tx + out[9]*ty + out[10]*tz);
+  out[12] = 0.0; out[13] = 0.0; out[14] = 0.0; out[15] = 1.0;
+}
+
+void weblox_game_tap_observe_gpu_upload(unsigned offset, const void* data,
+                                        size_t len) {
+  if (!G.initialised) return;
+  if (offset != 0 || len < 64 || !data) return;
+  const float* m = (const float*)data;
+  if (!is_view_matrix(m)) return;
+
+  /* Candidate filtering: a view matrix is uploaded many times a frame per
+   * pipeline, and model matrices also pass is_view_matrix. The view matrix
+   * is the one whose translation stays close to the previous accepted
+   * translation. New candidates far from the last accepted have to stay
+   * consistent for a few uploads before we switch.
+   *
+   * Hot state: current accepted translation; a pending candidate with a
+   * hit counter. Accessed only by the one GPU-submit thread. */
+  static int    have_last = 0;
+  static double last_tx = 0, last_ty = 0, last_tz = 0;
+  static double pending_tx = 0, pending_ty = 0, pending_tz = 0;
+  static int    pending_hits = 0;
+  static long long logged_first = 0;
+
+  double cam[16];
+  invert_view_matrix(m, cam);
+  const double cx = cam[3], cy = cam[7], cz = cam[11];
+
+  /* The camera is usually within +/-10000 studs in Roblox's world. */
+  if (fabs(cx) > 50000.0 || fabs(cy) > 50000.0 || fabs(cz) > 50000.0) return;
+
+  int accept = 0;
+  if (!have_last) {
+    accept = 1;
+  } else {
+    double dx = cx - last_tx, dy = cy - last_ty, dz = cz - last_tz;
+    double d2 = dx*dx + dy*dy + dz*dz;
+    if (d2 < 500.0 * 500.0) {
+      /* Close to previous accepted: trust it. */
+      accept = 1;
+      pending_hits = 0;
+    } else {
+      /* Far from previous. Treat as pending; promote after N consecutive
+       * uploads in a similar neighbourhood. */
+      double pdx = cx - pending_tx, pdy = cy - pending_ty, pdz = cz - pending_tz;
+      double pd2 = pdx*pdx + pdy*pdy + pdz*pdz;
+      if (pending_hits > 0 && pd2 < 500.0 * 500.0) {
+        pending_hits++;
+      } else {
+        pending_tx = cx; pending_ty = cy; pending_tz = cz;
+        pending_hits = 1;
+      }
+      if (pending_hits >= 3) accept = 1;
+    }
+  }
+
+  if (!accept) return;
+  have_last = 1;
+  last_tx = cx; last_ty = cy; last_tz = cz;
+  pending_hits = 0;
+
+  if (!logged_first) {
+    fprintf(stderr,
+            "[game-tap] camera CFrame locked: pos=(%.1f, %.1f, %.1f)\n",
+            cx, cy, cz);
+    logged_first = 1;
+  }
+
+  weblox_game_tap_set_self_cframe(cam);
 }
 
 void weblox_game_tap_tick(long long now_ns) {
