@@ -123,6 +123,98 @@ static const char* settings_json(char** owned) {
 }
 
 #ifdef WEBLOX_USE_HTTP
+/* Memory saver (2026-12-09): engine settings that cut what the client keeps in
+ * RAM - texture quality and mip levels, terrain texture slices, grass, post
+ * effects, voxel lighting, mesh LOD - added to "applicationSettings" the way
+ * the WebClientApp settings blob carries every other flag.  Rendering
+ * choices only; nothing that changes how the game plays.
+ *   WEBLOX_LOW_MEMORY=1  balanced (lowest textures, quality level 1)
+ *   WEBLOX_LOW_MEMORY=2  headless (also the smallest mips and no lighting)
+ *   WEBLOX_FFLAGS={...}  extra/overriding entries (JSON object), applied last
+ * An unknown name is ignored by the engine, as on the desktop client. */
+static const char* const k_low_mem_1[][2] = {
+    {"DFFlagTextureQualityOverrideEnabled", "True"},
+    {"DFIntTextureQualityOverride", "0"},
+    {"FIntDebugTextureManagerSkipMips", "2"},
+    {"FIntTerrainArraySliceSize", "4"},
+    {"FIntFRMMinGrassDistance", "0"},
+    {"FIntFRMMaxGrassDistance", "0"},
+    {"FIntRenderGrassDetailStrands", "0"},
+    {"FFlagDisablePostFx", "True"},
+    {"DFIntDebugFRMQualityLevelOverride", "1"},
+    {"FIntRomarkStartWithGraphicQualityLevel", "1"},
+    {"DFIntCSGLevelOfDetailSwitchingDistance", "0"},
+    {"DFIntCSGLevelOfDetailSwitchingDistanceL12", "0"},
+    {"DFIntCSGLevelOfDetailSwitchingDistanceL23", "0"},
+    {"DFIntCSGLevelOfDetailSwitchingDistanceL34", "0"},
+};
+static const char* const k_low_mem_2[][2] = {
+    {"FIntDebugTextureManagerSkipMips", "8"},
+    {"DFFlagDebugPauseVoxelizer", "True"},
+    {"FIntRenderShadowIntensity", "0"},
+    {"FFlagDebugSkyGray", "True"},
+};
+
+static void set_flag(yyjson_mut_doc* d, yyjson_mut_val* obj, const char* k,
+                     const char* v) {
+  yyjson_mut_obj_remove_str(obj, k);
+  yyjson_mut_obj_add(obj, yyjson_mut_strcpy(d, k), yyjson_mut_strcpy(d, v));
+}
+
+/* Returns the settings to use: `in` unchanged, or a new malloc'd JSON (then
+ * *owned is replaced and the old one freed). */
+static const char* apply_flag_overrides(const char* in, char** owned) {
+  const char* lm = getenv("WEBLOX_LOW_MEMORY");
+  const int level = (lm && *lm >= '1' && *lm <= '9') ? *lm - '0' : 0;
+  const char* extra = getenv("WEBLOX_FFLAGS");
+  if (!level && !(extra && *extra)) return in;
+  yyjson_doc* doc = yyjson_read(in, strlen(in), 0);
+  if (!doc) { fprintf(stderr, "[prep] settings are not JSON; flags not applied\n"); return in; }
+  yyjson_mut_doc* md = yyjson_doc_mut_copy(doc, NULL);
+  yyjson_doc_free(doc);
+  if (!md) return in;
+  yyjson_mut_val* root = yyjson_mut_doc_get_root(md);
+  yyjson_mut_val* app = yyjson_mut_obj_get(root, "applicationSettings");
+  if (!yyjson_mut_is_obj(app)) {
+    app = yyjson_mut_obj(md);
+    yyjson_mut_obj_add_val(md, root, "applicationSettings", app);
+  }
+  int n = 0;
+  if (level >= 1)
+    for (size_t i = 0; i < sizeof k_low_mem_1 / sizeof *k_low_mem_1; ++i, ++n)
+      set_flag(md, app, k_low_mem_1[i][0], k_low_mem_1[i][1]);
+  if (level >= 2)
+    for (size_t i = 0; i < sizeof k_low_mem_2 / sizeof *k_low_mem_2; ++i, ++n)
+      set_flag(md, app, k_low_mem_2[i][0], k_low_mem_2[i][1]);
+  if (extra && *extra) {
+    yyjson_doc* ed = yyjson_read(extra, strlen(extra), 0);
+    yyjson_val* eo = ed ? yyjson_doc_get_root(ed) : NULL;
+    if (yyjson_is_obj(eo)) {
+      size_t idx, max;
+      yyjson_val *k, *v;
+      yyjson_obj_foreach(eo, idx, max, k, v) {
+        char num[64];
+        const char* val = yyjson_is_str(v) ? yyjson_get_str(v)
+                          : yyjson_is_bool(v) ? (yyjson_get_bool(v) ? "True" : "False")
+                          : (snprintf(num, sizeof num, "%lld", (long long)yyjson_get_sint(v)), num);
+        set_flag(md, app, yyjson_get_str(k), val);
+        ++n;
+      }
+    } else {
+      fprintf(stderr, "[prep] WEBLOX_FFLAGS is not a JSON object; ignored\n");
+    }
+    yyjson_doc_free(ed);
+  }
+  char* out = yyjson_mut_write(md, 0, NULL);
+  yyjson_mut_doc_free(md);
+  if (!out) return in;
+  fprintf(stderr, "[prep] %d engine setting(s) applied (memory saver level %d)\n",
+          n, level);
+  free(*owned);
+  *owned = out;
+  return out;
+}
+
 // The engine's authenticated-user binding is separate from the place id; the
 // browser passes the account id from the join/realtime session. 0 means the
 // joinScript did not carry one, in which case the binding is left at its
@@ -355,6 +447,9 @@ int weblox_prepare(w2c_WebClient* inst) {
 
   char* owned_settings = NULL;
   const char* settings = settings_json(&owned_settings);
+#ifdef WEBLOX_USE_HTTP
+  settings = apply_flag_overrides(settings, &owned_settings);
+#endif
   const int64_t place = place_id();
   int failures = 0;
   const char* no_bind = getenv("WC_NOBIND");

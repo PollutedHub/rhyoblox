@@ -45,6 +45,16 @@ static int cpu_count(void) {
 #else
     cached = 1;  // C11 has no portable processor-count query
 #endif
+    /* Memory saver: the engine starts one job-pool worker per reported core
+     * (16 on a 16-thread PC), each with its own instance, stacks and buffers.
+     * Fewer workers is less RAM; 4 (2 when headless) still keeps it smooth. */
+    const char* lm = getenv("WEBLOX_LOW_MEMORY");
+    const int level = (lm && *lm >= '1' && *lm <= '9') ? *lm - '0' : 0;
+    const int cap = level >= 2 ? 2 : level == 1 ? 4 : 0;
+    if (cap && cached > cap) {
+      fprintf(stderr, "[host] memory saver: reporting %d cores (of %d)\n", cap, cached);
+      cached = cap;
+    }
   }
   return cached;
 }

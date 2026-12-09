@@ -150,7 +150,62 @@ static void health_memory(double* ws_gb, double* commit_gb, double* sys_free_gb)
 #endif
 }
 
+#ifdef _WIN32
+/* Resident bytes of [base, base+len), sampling one page in `step` (the call
+ * is cheap but a 4 GiB range has a million pages). */
+static double resident_mb(const unsigned char* base, size_t len, size_t step) {
+  enum { CHUNK = 8192 };
+  static PSAPI_WORKING_SET_EX_INFORMATION q[CHUNK];
+  const size_t page = 4096, pages = len / page;
+  size_t sampled = 0, valid = 0;
+  for (size_t i = 0; i < pages;) {
+    size_t n = 0;
+    for (; n < CHUNK && i < pages; ++n, i += step)
+      q[n].VirtualAddress = (PVOID)(base + i * page);
+    if (!QueryWorkingSetEx(GetCurrentProcess(), q, (DWORD)(n * sizeof *q))) return -1;
+    for (size_t k = 0; k < n; ++k) valid += q[k].VirtualAttributes.Valid;
+    sampled += n;
+  }
+  return sampled ? (double)valid * (double)len / (double)sampled / 1048576.0 : 0;
+}
+#endif
+
+/* [mem] every 60 s: where the working set is - the guest heap (the engine's
+ * own memory), the program's code, the per-thread function tables - and the
+ * rest (GPU driver, Dawn, stacks, host buffers). */
+static void mem_report(void) {
+#ifdef _WIN32
+  PROCESS_MEMORY_COUNTERS_EX pmc;
+  memset(&pmc, 0, sizeof pmc);
+  pmc.cb = sizeof pmc;
+  if (!GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof pmc)) return;
+  const double ws = (double)pmc.WorkingSetSize / 1048576.0;
+  const double guest = resident_mb((const unsigned char*)g_mem.data, (size_t)g_mem.size, 16);
+  double code = 0;
+  HMODULE self = GetModuleHandleA(NULL);
+  if (self) {
+    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)self;
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)((const unsigned char*)self + dos->e_lfanew);
+    code = resident_mb((const unsigned char*)self, nt->OptionalHeader.SizeOfImage, 4);
+  }
+  double tables = 0;
+#ifdef WEBLOX_HAVE_SDL3
+  w2c_WebClient* inst = weblox_current_instance();
+  if (inst)
+    tables = (double)inst->w2c_0x5F_indirect_function_table.size *
+             (double)sizeof(wasm_rt_funcref_t) * (double)(weblox_threads_live() + 1) / 1048576.0;
+#endif
+  fprintf(stderr, "[mem] ws=%.0fMB: guest heap %.0fMB, program code %.0fMB, "
+                  "function tables %.0fMB, other %.0fMB (GPU driver, Dawn, stacks, host)\n",
+          ws, guest, code, tables, ws - guest - code - tables);
+#endif
+}
+
 static void health_print(long long now, long long t0) {
+  {
+    static int n;
+    if (n++ % 6 == 0) mem_report();
+  }
   double ws, commit, sys_free;
   health_memory(&ws, &commit, &sys_free);
   unsigned live = 0;
@@ -684,9 +739,37 @@ static long long percentile_us(const long long* values, int count, int pct) {
   return at;
 }
 
+#ifdef _WIN32
+/* The C runtime hands main() its arguments in the ANSI code page, so a window
+ * title like "WebClient · Name" (or any non-English display name) arrived as
+ * "WebClient ? Name".  Rebuild argv as UTF-8 from the wide command line;
+ * SDL and the status file expect UTF-8.  Keeps the original on any failure. */
+static char** utf8_argv(int* argc, char** argv) {
+  typedef LPWSTR* (WINAPI * split_fn)(LPCWSTR, int*);
+  HMODULE sh = LoadLibraryA("shell32.dll");
+  split_fn split = sh ? (split_fn)(void*)GetProcAddress(sh, "CommandLineToArgvW") : NULL;
+  int n = 0;
+  LPWSTR* w = split ? split(GetCommandLineW(), &n) : NULL;
+  if (!w || n != *argc) return argv;
+  char** out = (char**)calloc((size_t)n + 1, sizeof *out);
+  if (!out) return argv;
+  for (int i = 0; i < n; ++i) {
+    int len = WideCharToMultiByte(CP_UTF8, 0, w[i], -1, NULL, 0, NULL, NULL);
+    out[i] = len > 0 ? (char*)malloc((size_t)len) : NULL;
+    if (!out[i] || !WideCharToMultiByte(CP_UTF8, 0, w[i], -1, out[i], len, NULL, NULL))
+      return argv;
+  }
+  LocalFree(w);
+  return out;
+}
+#endif
+
 int main(int argc, char** argv) {
   const long long t_start = now_ns();
   setvbuf(stdout, NULL, _IONBF, 0);
+#ifdef _WIN32
+  argv = utf8_argv(&argc, argv);
+#endif
 
   /* Diagnostics: when WEBLOX_LOG_FILE is set, send stderr (all the host trace)
    * to that file, unbuffered, so a capture survives a pipe and a force-kill of
@@ -764,6 +847,11 @@ int main(int argc, char** argv) {
      * priority keeps several clients from starving the desktop. */
     set_env("WEBLOX_NO_AUDIO", "1");
     if (!getenv("WEBLOX_FPS_CAP")) set_env("WEBLOX_FPS_CAP", "10");
+    /* Nobody sees the picture: render small (the engine sizes its render
+     * targets to the canvas) and use the strongest memory saver
+     * (prepare.c / host_info.c) unless the launcher chose otherwise. */
+    if (!getenv("WC_WINDOW_SIZE")) set_env("WC_WINDOW_SIZE", "640x360");
+    if (!getenv("WEBLOX_LOW_MEMORY")) set_env("WEBLOX_LOW_MEMORY", "2");
 #ifdef _WIN32
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
 #endif

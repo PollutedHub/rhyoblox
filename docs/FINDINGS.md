@@ -2,6 +2,36 @@
 
 Measured against `version-aef21dbbee1e453e` (0.749) unless stated otherwise;
 
+### Memory saver, [mem] breakdown, UTF-8 arguments (2026-12-09)
+
+Runs through Rhyolite on `c90b060`/`588c8f9`: working set 1.48-1.54 GB in
+every session, low graphics or not; commit 5.1-5.3 GB (the 4 GiB guest range
+is committed up front, `allocate_memory`, so commit is not RAM). Early result
+for the canBlock change: the old build hit the Event panic three times in 10
+minutes of play (53 s, 2 s, 213 s); three canBlock=0 runs (270 s, 170 s+,
+170 s+) had none - the 270 s one ended by a server kick for the same account
+joining from another device.
+
+- `[mem]` every 60 s: working set split into guest heap (resident pages of
+  the guest range, sampled 1 in 16 with `QueryWorkingSetEx`), program code
+  (the image, 1 in 4), per-thread function tables (table size x funcref size
+  x instances) and the rest (GPU driver, Dawn, stacks, host).
+- `WEBLOX_LOW_MEMORY=1|2` (`prepare.c`): engine settings merged into
+  `applicationSettings` - texture quality override 0, skip 2 mips, terrain
+  array slice 4, grass off, post FX off, quality level 1, CSG LOD distances 0;
+  level 2 adds skip 8 mips, paused voxelizer (no voxel lighting), shadow
+  intensity 0. Rendering choices only. `WEBLOX_FFLAGS={...}` adds or
+  overrides entries. `host_info.c` also reports 4 cores (2 at level 2), so the
+  engine starts 4 job-pool workers instead of one per logical CPU (16 on the
+  tester's PC).
+- Headless defaults to level 2 and a 640x360 canvas (render targets follow
+  the canvas) unless the launcher sets `WEBLOX_LOW_MEMORY` / `WC_WINDOW_SIZE`.
+- Windows: `main()` rebuilds argv as UTF-8 from `GetCommandLineW`; the CRT's
+  ANSI argv turned the title "WebClient · Name" into "WebClient ? Name".
+
+Whether these flags exist in the WebClient build is not yet measured; the
+next `[mem]` lines will show the effect. Not yet confirmed by a run.
+
 ### Main thread ran with canBlock=1; Chrome runs it with canBlock=0 (2026-12-09)
 
 Build `c90b060`, 2026-12-09 04:17: after 721 s in game the client died with
