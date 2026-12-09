@@ -275,6 +275,13 @@ jobs:
           cat "$PWD/build-ci/compiler.txt"
           zstd --version
 
+      - name: Swap (Android)
+        if: steps.asset.outputs.skip != 'true' && matrix.platform == 'android-arm64'
+        run: |
+          sudo fallocate -l 16G /mnt/weblox.swap && sudo chmod 600 /mnt/weblox.swap \
+            && sudo mkswap /mnt/weblox.swap >/dev/null && sudo swapon /mnt/weblox.swap || true
+          free -h
+
       - name: Fetch generated sources
         if: steps.asset.outputs.skip != 'true'
         env:
@@ -448,6 +455,10 @@ jobs:
           jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)
           # A 277 MB TU at O3 can exceed 2 GB of RSS; macOS runners have 7 GB.
           if [ "$RUNNER_OS" = "macOS" ] && [ "$jobs" -gt 3 ]; then jobs=3; fi
+          # NDK clang at O3 needs more memory per generated TU than the system
+          # clang: four at once took the 16 GB runner down (run 48283114939,
+          # "runner has received a shutdown signal" 46 min in)
+          if [ "$PLATFORM" = android-arm64 ] && [ "$jobs" -gt 2 ]; then jobs=2; fi
           echo "compiling with $jobs parallel jobs"
 
           # Per-TU timing answers "which translation unit is the floor" after a
