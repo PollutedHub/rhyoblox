@@ -40,7 +40,11 @@ Fix (`src/webtransport.c`):
   packets per call (was 8).
 - `wt_shutdown` stops the thread and resets connections under the lock.
 
-Not yet confirmed by a run.
+Confirmed 2026-12-09 (build `c90b060`): `[wt] network thread running`, an 8+
+minute session with server traffic steady the whole way (stream bytes rising
+~120-230 KB every 10 s, datagrams in rising in step), `capsules=0`, no
+disconnect - including through 1.4 s and 0.5 s frames that previously starved
+the connection.
 
 ### Intermittent "actions do nothing" in game: [net] diagnostics; launcher options; status file (2026-12-08)
 
