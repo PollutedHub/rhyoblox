@@ -123,9 +123,14 @@ u32 w2c_env_emscripten_set_visibilitychange_callback_on_thread(
   return 0;
 }
 
-/* WebClient.js returns 1 for `visibilityState === "visible"`, 0 otherwise. */
+/* WebClient.js returns 1 for `visibilityState === "visible"`, 0 otherwise.
+ * In full-headless we LIE and report "visible" — otherwise the engine
+ * throttles its own frame pump and input delegate, which broke Test Input
+ * and input scripts under --full-headless. There's no canvas to actually
+ * show either way, so the lie is harmless. */
 u32 w2c_env_emscripten_get_visibility_status(struct w2c_env* env, u32 arg) {
   (void)env; (void)arg;
+  if (getenv("WEBLOX_FULL_HEADLESS")) return 1u;
   return g_visible ? 1u : 0u;
 }
 

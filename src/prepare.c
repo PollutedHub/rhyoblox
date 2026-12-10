@@ -163,8 +163,9 @@ static const char* const k_low_mem_2[][2] = {
 };
 /* Level 3: full-headless farming. Guest heap hard-cap + every optional
  * render / world subsystem off. Physics stays on so the character moves,
- * Humanoid alive so the server doesn't kick for inactivity, scripts tick
- * so farming automation still runs. */
+ * Humanoid alive, scripts tick, UI services alive (Chat / Notifications)
+ * because the engine's input delegate is part of the UI subsystem and
+ * disabling it was breaking Test Input + input scripts under full-headless. */
 static const char* const k_low_mem_3[][2] = {
     /* Hard cap the wasm heap. Default is 32768 (2 GiB). 8192 = 512 MiB,
      * enough for most simulator/farming games. If a game needs more the
@@ -174,7 +175,6 @@ static const char* const k_low_mem_3[][2] = {
     {"FFlagDebugDisableTerrain", "True"},
     {"DFIntDebugFRMQualityLevelOverride", "0"},
     {"FIntRenderShadowIntensity", "0"},
-    {"FFlagDebugRenderingSetDeterministicFrameRate", "False"},
     {"FFlagDisableParticleEmission", "True"},
     {"FFlagDisableAutomaticParticleEmissionCulling", "True"},
     {"FIntDebugParticleMaxParticles", "0"},
@@ -182,26 +182,17 @@ static const char* const k_low_mem_3[][2] = {
     {"FIntTerrainMaxDecorationChunksPerFrame", "0"},
     /* No lighting / no reflections / no bloom. */
     {"DFFlagDebugPauseVoxelizer", "True"},
-    {"FFlagEnvMapSkybox", "False"},
     {"FFlagDisablePostFx", "True"},
-    {"FFlagRenderGuiAsAtlas", "True"},
-    /* Humanoid animations: keep on (farming scripts depend on them firing). */
-    /* Audio, video and sound services out. */
-    {"FFlagSoundServiceDisabled", "True"},
-    {"FFlagDisableSound", "True"},
-    {"FIntVoiceChatSampleRate", "0"},
-    /* Chat / notification UI off (saves PlayerGui heap). */
-    {"FFlagDisableChatBar", "True"},
-    {"FFlagDebugDisableNotificationsService", "True"},
-    /* Analytics / telemetry off (saves a bunch of periodic HTTP work). */
-    {"FFlagDebugDisableTelemetryEphemeralCounter", "True"},
-    {"FFlagDebugDisableTelemetryEventIngest", "True"},
-    {"FFlagDebugDisableTelemetryV2Counter", "True"},
-    {"FFlagDebugDisableTelemetryV2Event", "True"},
-    {"FFlagDebugDisableTelemetryV2Stat", "True"},
-    {"FFlagEnableAnalyticsForTracking", "False"},
     /* InExperience OTA patch system off (saves 15 MB rbxm download). */
     {"DFFlagInExperienceOTAEnabled", "False"},
+    /* NOTE: previously had these but they broke Test Input / input scripts
+     * because the engine's InputDelegate is wired through Chat/Notification/
+     * Sound services:
+     *   FFlagSoundServiceDisabled, FFlagDisableSound,
+     *   FFlagDisableChatBar, FFlagDebugDisableNotificationsService
+     * Removed. Audio is already killed host-side via WEBLOX_NO_AUDIO (no
+     * SDL audio stream), so the engine's SoundService allocates its
+     * objects but never actually plays anything. */
 };
 
 static void set_flag(yyjson_mut_doc* d, yyjson_mut_val* obj, const char* k,
