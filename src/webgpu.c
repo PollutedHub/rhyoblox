@@ -37,6 +37,7 @@
 #include "window.h"
 #include "status.h"
 #include "game_tap.h"
+#include "full_headless.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -1832,6 +1833,13 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     return 0;
   }
   if (!strcmp(n, "QueueSubmit")) {
+    if (weblox_full_headless()) {
+      /* No GPU work to submit. Still bump the counter so throughput stats
+       * look consistent and the frame-end tap fires. */
+      ++g_submits;
+      weblox_game_tap_observe_frame_end();
+      return 0;
+    }
     /* Handle 0 is the preinitialized device's default queue: the engine uses
      * device.queue without calling DeviceGetQueue. */
     WGPUQueue q = a0 ? (WGPUQueue)gpu_get(a0) : g_queue;
@@ -1864,7 +1872,8 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     /* WebClient.js v_: (queue, buffer, bufferOffset, dataPtr, size). */
     const void* src = guest_ptr(a3, (size_t)args[4]);
     if (src) {
-      wgpuQueueWriteBuffer(q, b, args[2], src, (size_t)args[4]);
+      if (!weblox_full_headless())
+        wgpuQueueWriteBuffer(q, b, args[2], src, (size_t)args[4]);
       /* Camera CFrame tap: inspect each upload for a view matrix. */
       weblox_game_tap_observe_gpu_upload((unsigned)args[2], src,
                                          (size_t)args[4]);
@@ -1872,6 +1881,7 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
     return 0;
   }
   if (!strcmp(n, "QueueWriteTexture")) {
+    if (weblox_full_headless()) return 0;  /* no texture uploads */
     WGPUQueue q = a0 ? (WGPUQueue)gpu_get(a0) : g_queue;
     if (!q) { gpu_log_once("QueueWriteTexture (bad queue)"); return 0; }
     /* WebClient.js b_: (queue, textureInfo, dataPtr, size, layout, extent). */
@@ -2062,6 +2072,9 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
   }
   if (!strcmp(n, "RenderPassEncoderDraw")) {
     WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
+    /* Full-headless: engine thinks the draw happened; we skip it entirely.
+     * Physics/scripts/replication don't need the GPU output. */
+    if (weblox_full_headless()) { ++g_draws; ++g_pass_draws; return 0; }
     if (p) { wgpuRenderPassEncoderDraw(p, (u32)args[1], (u32)args[2],
                                        (u32)args[3], (u32)args[4]);
              if (g_pass_big && gpu_trace() && g_pass_draws < 8)
@@ -2073,6 +2086,7 @@ u32 webgpu_dispatch(const char* name, const u64* args, u32 argc) {
   }
   if (!strcmp(n, "RenderPassEncoderDrawIndexed")) {
     WGPURenderPassEncoder p = (WGPURenderPassEncoder)gpu_get(a0);
+    if (weblox_full_headless()) { ++g_draws; ++g_pass_draws; return 0; }
     if (p) { wgpuRenderPassEncoderDrawIndexed(p, (u32)args[1], (u32)args[2],
                                              (u32)args[3], (u32)args[4],
                                              (u32)args[5]);
@@ -2394,6 +2408,14 @@ static void gpu_present_clear(WGPUTexture tex) {
 }
 
 void webgpu_present(u32 device, u32 texture, u32 command_buffer) {
+  /* Full-headless: skip the acquire / submit / present entirely.
+   * The engine's frame counter still ticks via g_presents so the health
+   * line and FPS telemetry look normal. */
+  if (weblox_full_headless()) {
+    (void)device; (void)texture; (void)command_buffer;
+    ++g_presents;
+    return;
+  }
   if (g_present_clear_cached < 0)
     g_present_clear_cached = getenv("WEBLOX_PRESENT_CLEAR") != NULL;
 #if defined(WEBLOX_HAVE_DAWN) && defined(WEBLOX_HAVE_DAWN_SURFACE)

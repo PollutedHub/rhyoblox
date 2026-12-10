@@ -4,6 +4,7 @@
 #include "http.h"
 #include "guest.h"
 #include "fs.h"
+#include "full_headless.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -189,6 +190,19 @@ u32 w2c_env_js_fetch_file(struct w2c_env* env, u32 urlp, u32 dst, u32 want) {
   if (!url || !*url) return (u32)-1;
   if (!strncmp(url, "data:", 5) || !strncmp(url, "rbxthumb://", 11))
     return (u32)-1;
+  /* Full-headless: render-only assets (textures, meshes, sounds, shaders,
+   * fonts) are served as empty success. The engine skips the render step
+   * silently; nothing in gameplay depends on the bytes. Massive bandwidth
+   * and RAM win for mass-farming instances. */
+  if (weblox_full_headless() && weblox_full_headless_skip_asset(url)) {
+    static int once = 0;
+    if (!once) {
+      fprintf(stderr, "[fetch] full-headless: dropping render-only assets (%s …)\n", url);
+      once = 1;
+    }
+    (void)dst; (void)want;
+    return 0;  /* zero bytes read, 'success' */
+  }
 
   char path[1024];
   int is_http = !strncmp(url, "http://", 7) || !strncmp(url, "https://", 8);

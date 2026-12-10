@@ -430,6 +430,12 @@ static void print_usage(const char* program) {
       "  --background-fps N    frame cap while the window is unfocused or\n"
       "                        minimised (0 = same as --fps-cap)\n"
       "  --headless            hidden window, no audio, low priority, 10 fps\n"
+      "  --full-headless       render pipeline stripped: no GPU draws, no\n"
+      "                        texture/mesh/sound/font/shader fetches, no\n"
+      "                        audio, no window. Physics, scripts and the\n"
+      "                        replication network still run at full fps.\n"
+      "                        For mass-farming setups; aims at 50-150 MB\n"
+      "                        RAM and 1-3% CPU per instance.\n"
       "                        unless --fps-cap says otherwise\n"
       "  --mute                no audio\n"
       "  --title TEXT          window title, e.g. the account name\n"
@@ -558,6 +564,7 @@ static int parse_args(int argc, char** argv, cli_options* opt) {
     {
       static const struct { const char* flag; const char* env; } bare[] = {
           {"--headless", "WEBLOX_HEADLESS"},
+          {"--full-headless", "WEBLOX_FULL_HEADLESS"},
           {"--mute", "WEBLOX_NO_AUDIO"},
           {"--exit-on-leave", "WEBLOX_EXIT_ON_LEAVE"},
       };
@@ -992,12 +999,28 @@ int main(int argc, char** argv) {
 #ifdef WEBLOX_HAVE_SDL3
   weblox_fibers_init();
   int have_window = 0;
+  /* --full-headless implies --headless and stays at full FPS so scripts and
+   * physics tick at normal rate. The heavy lifting (no GPU work, no render
+   * assets) happens in src/webgpu.c and src/fetch.c via full_headless.h. */
+  if (!opt.self_test && env_flag("WEBLOX_FULL_HEADLESS")) {
+    set_env("WEBLOX_HEADLESS", "1");
+    set_env("WEBLOX_NO_AUDIO", "1");
+    if (!getenv("WEBLOX_LOW_MEMORY")) set_env("WEBLOX_LOW_MEMORY", "2");
+    if (!getenv("WC_WINDOW_SIZE"))    set_env("WC_WINDOW_SIZE", "320x240");
+#ifdef _WIN32
+    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+#endif
+    fprintf(stderr,
+            "[host] full-headless: no GPU work, no render-only fetches, "
+            "no audio, no window\n");
+  }
   if (!opt.self_test && env_flag("WEBLOX_HEADLESS")) {
     /* Headless: the window stays hidden (window_sdl.c), no audio, and unless a
      * cap was given the engine runs at 10 frames a second; below-normal
      * priority keeps several clients from starving the desktop. */
     set_env("WEBLOX_NO_AUDIO", "1");
-    if (!getenv("WEBLOX_FPS_CAP")) set_env("WEBLOX_FPS_CAP", "10");
+    if (!env_flag("WEBLOX_FULL_HEADLESS") && !getenv("WEBLOX_FPS_CAP"))
+      set_env("WEBLOX_FPS_CAP", "10");
     /* Nobody sees the picture: render small (the engine sizes its render
      * targets to the canvas) and use the strongest memory saver
      * (prepare.c / host_info.c) unless the launcher chose otherwise. */
