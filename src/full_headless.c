@@ -3,7 +3,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 static int g_state = -1;  /* -1 uninit, 0 off, 1 on */
 
