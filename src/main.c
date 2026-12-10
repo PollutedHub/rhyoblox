@@ -1008,7 +1008,10 @@ int main(int argc, char** argv) {
   if (!opt.self_test && env_flag("WEBLOX_FULL_HEADLESS")) {
     set_env("WEBLOX_HEADLESS", "1");
     set_env("WEBLOX_NO_AUDIO", "1");
-    if (!getenv("WEBLOX_LOW_MEMORY")) set_env("WEBLOX_LOW_MEMORY", "2");
+    /* Level 3 = farming preset: 512 MiB wasm heap cap + terrain/particle/
+     * lighting/audio/telemetry off + InExperience patch system off. See
+     * prepare.c k_low_mem_3. */
+    if (!getenv("WEBLOX_LOW_MEMORY")) set_env("WEBLOX_LOW_MEMORY", "3");
     if (!getenv("WC_WINDOW_SIZE"))    set_env("WC_WINDOW_SIZE", "320x240");
     if (!getenv("WEBLOX_FPS_CAP"))    set_env("WEBLOX_FPS_CAP", "60");
 #ifdef _WIN32
@@ -1016,7 +1019,7 @@ int main(int argc, char** argv) {
 #endif
     fprintf(stderr,
             "[host] full-headless: no GPU work, no render-only fetches, "
-            "no audio, no window, 60 FPS cap\n");
+            "no audio, no window, 60 FPS cap, memory saver level 3\n");
   }
   if (!opt.self_test && env_flag("WEBLOX_HEADLESS")) {
     /* Headless: the window stays hidden (window_sdl.c), no audio, and unless a

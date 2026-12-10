@@ -161,6 +161,48 @@ static const char* const k_low_mem_2[][2] = {
     {"FIntRenderShadowIntensity", "0"},
     {"FFlagDebugSkyGray", "True"},
 };
+/* Level 3: full-headless farming. Guest heap hard-cap + every optional
+ * render / world subsystem off. Physics stays on so the character moves,
+ * Humanoid alive so the server doesn't kick for inactivity, scripts tick
+ * so farming automation still runs. */
+static const char* const k_low_mem_3[][2] = {
+    /* Hard cap the wasm heap. Default is 32768 (2 GiB). 8192 = 512 MiB,
+     * enough for most simulator/farming games. If a game needs more the
+     * engine OOMs - raise WEBLOX_FFLAGS={"FIntWasmMemoryPages":"16384"}. */
+    {"FIntWasmMemoryPages", "8192"},
+    /* Terrain, trees, grass, particles, decals, shadows - all off. */
+    {"FFlagDebugDisableTerrain", "True"},
+    {"DFIntDebugFRMQualityLevelOverride", "0"},
+    {"FIntRenderShadowIntensity", "0"},
+    {"FFlagDebugRenderingSetDeterministicFrameRate", "False"},
+    {"FFlagDisableParticleEmission", "True"},
+    {"FFlagDisableAutomaticParticleEmissionCulling", "True"},
+    {"FIntDebugParticleMaxParticles", "0"},
+    {"FIntRenderMaxParticleCount", "0"},
+    {"FIntTerrainMaxDecorationChunksPerFrame", "0"},
+    /* No lighting / no reflections / no bloom. */
+    {"DFFlagDebugPauseVoxelizer", "True"},
+    {"FFlagEnvMapSkybox", "False"},
+    {"FFlagDisablePostFx", "True"},
+    {"FFlagRenderGuiAsAtlas", "True"},
+    /* Humanoid animations: keep on (farming scripts depend on them firing). */
+    /* Audio, video and sound services out. */
+    {"FFlagSoundServiceDisabled", "True"},
+    {"FFlagDisableSound", "True"},
+    {"FIntVoiceChatSampleRate", "0"},
+    /* Chat / notification UI off (saves PlayerGui heap). */
+    {"FFlagDisableChatBar", "True"},
+    {"FFlagDebugDisableNotificationsService", "True"},
+    /* Analytics / telemetry off (saves a bunch of periodic HTTP work). */
+    {"FFlagDebugDisableTelemetryEphemeralCounter", "True"},
+    {"FFlagDebugDisableTelemetryEventIngest", "True"},
+    {"FFlagDebugDisableTelemetryV2Counter", "True"},
+    {"FFlagDebugDisableTelemetryV2Event", "True"},
+    {"FFlagDebugDisableTelemetryV2Stat", "True"},
+    {"FFlagEnableAnalyticsForTracking", "False"},
+    /* InExperience OTA patch system off (saves 15 MB rbxm download). */
+    {"DFFlagInExperienceOTAEnabled", "False"},
+};
 
 static void set_flag(yyjson_mut_doc* d, yyjson_mut_val* obj, const char* k,
                      const char* v) {
@@ -193,6 +235,9 @@ static const char* apply_flag_overrides(const char* in, char** owned) {
   if (level >= 2)
     for (size_t i = 0; i < sizeof k_low_mem_2 / sizeof *k_low_mem_2; ++i, ++n)
       set_flag(md, app, k_low_mem_2[i][0], k_low_mem_2[i][1]);
+  if (level >= 3)
+    for (size_t i = 0; i < sizeof k_low_mem_3 / sizeof *k_low_mem_3; ++i, ++n)
+      set_flag(md, app, k_low_mem_3[i][0], k_low_mem_3[i][1]);
   if (extra && *extra) {
     yyjson_doc* ed = yyjson_read(extra, strlen(extra), 0);
     yyjson_val* eo = ed ? yyjson_doc_get_root(ed) : NULL;
