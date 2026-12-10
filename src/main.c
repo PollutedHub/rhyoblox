@@ -999,20 +999,24 @@ int main(int argc, char** argv) {
 #ifdef WEBLOX_HAVE_SDL3
   weblox_fibers_init();
   int have_window = 0;
-  /* --full-headless implies --headless and stays at full FPS so scripts and
-   * physics tick at normal rate. The heavy lifting (no GPU work, no render
-   * assets) happens in src/webgpu.c and src/fetch.c via full_headless.h. */
+  /* --full-headless implies --headless. Without a GPU-work vsync the main
+   * loop spins at thousands of iterations per second and starves the input
+   * pipe thread (Test Input and input scripts stop firing). Cap at 60 FPS
+   * so the pacing sleep actually runs and other threads get CPU. The
+   * engine's internal tick (physics, scripts, replication) still runs at
+   * that same 60 — plenty for farming scripts. */
   if (!opt.self_test && env_flag("WEBLOX_FULL_HEADLESS")) {
     set_env("WEBLOX_HEADLESS", "1");
     set_env("WEBLOX_NO_AUDIO", "1");
     if (!getenv("WEBLOX_LOW_MEMORY")) set_env("WEBLOX_LOW_MEMORY", "2");
     if (!getenv("WC_WINDOW_SIZE"))    set_env("WC_WINDOW_SIZE", "320x240");
+    if (!getenv("WEBLOX_FPS_CAP"))    set_env("WEBLOX_FPS_CAP", "60");
 #ifdef _WIN32
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
 #endif
     fprintf(stderr,
             "[host] full-headless: no GPU work, no render-only fetches, "
-            "no audio, no window\n");
+            "no audio, no window, 60 FPS cap\n");
   }
   if (!opt.self_test && env_flag("WEBLOX_HEADLESS")) {
     /* Headless: the window stays hidden (window_sdl.c), no audio, and unless a
