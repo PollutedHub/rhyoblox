@@ -171,8 +171,9 @@ static const char* const k_low_mem_3[][2] = {
      * enough for most simulator/farming games. If a game needs more the
      * engine OOMs - raise WEBLOX_FFLAGS={"FIntWasmMemoryPages":"16384"}. */
     {"FIntWasmMemoryPages", "8192"},
-    /* Terrain, trees, grass, particles, decals, shadows - all off. */
-    {"FFlagDebugDisableTerrain", "True"},
+    /* Grass, particles, decals, shadows - all off. Terrain itself stays: it
+     * is the ground in many games, and without it the character falls
+     * forever (jumps and walking from Test Input / input scripts do nothing). */
     {"DFIntDebugFRMQualityLevelOverride", "0"},
     {"FIntRenderShadowIntensity", "0"},
     {"FFlagDisableParticleEmission", "True"},
@@ -183,8 +184,9 @@ static const char* const k_low_mem_3[][2] = {
     /* No lighting / no reflections / no bloom. */
     {"DFFlagDebugPauseVoxelizer", "True"},
     {"FFlagDisablePostFx", "True"},
-    /* InExperience OTA patch system off (saves 15 MB rbxm download). */
-    {"DFFlagInExperienceOTAEnabled", "False"},
+    /* NOTE: DFFlagInExperienceOTAEnabled stays on: it delivers the player /
+     * core scripts (character controls among them), so turning it off left
+     * keys reaching the engine with nothing acting on them. */
     /* NOTE: previously had these but they broke Test Input / input scripts
      * because the engine's InputDelegate is wired through Chat/Notification/
      * Sound services:

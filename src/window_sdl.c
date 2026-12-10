@@ -918,6 +918,16 @@ static void pump_sdl_events(void) {
         memset(guest_ptr(at, sizeof(EmsKeyboard)), 0, sizeof(EmsKeyboard));
         fill_keyboard(at, down, &event.key);
         int was_focused = weblox_text_input_focused();
+        {
+          static unsigned g_key_logs;
+          if (g_key_logs < 20) {
+            ++g_key_logs;
+            fprintf(stderr, "[input] key %s %d -> engine %s%s\n", down ? "down" : "up",
+                    (int)event.key.scancode,
+                    g_callbacks[down ? CB_KEYDOWN : CB_KEYUP] ? "listening" : "NOT listening",
+                    was_focused ? " (a text box has focus)" : "");
+          }
+        }
         dispatch(down ? CB_KEYDOWN : CB_KEYUP,
                  down ? 2 /* KEYDOWN */ : 3 /* KEYUP */, at);
         if (!down) {
@@ -1230,6 +1240,12 @@ static SDL_Keymod g_pipe_mod;
 static float g_pipe_x, g_pipe_y;
 
 static void pipe_line(char* line) {
+  /* the first lines and then every 200th, so a log shows input arriving */
+  static unsigned long g_pipe_lines;
+  ++g_pipe_lines;
+  if (g_pipe_lines <= 20 || g_pipe_lines % 200 == 0)
+    fprintf(stderr, "[input] pipe #%lu: %s%s\n", g_pipe_lines, line,
+            g_window ? "" : " (dropped: no window)");
   if (!g_window) return;
   SDL_Event e;
   SDL_zero(e);
