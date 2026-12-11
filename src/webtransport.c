@@ -291,6 +291,13 @@ typedef struct {
   u64 in_ring[WT_STREAM_MAX];
   u64 in_progress_ns[WT_STREAM_MAX];
   u64 in_waiting[WT_STREAM_MAX];   /* bytes held in the host chunk list */
+  /* Flow-control credit owed to the server for a stream: bytes the engine's
+   * ring has taken since the network thread last granted credit.  Written on
+   * the owner thread (ring writes), read and reset by whoever services QUIC.
+   * Credit only for bytes the engine actually has is a browser's backpressure:
+   * a slow or paused reader makes the server wait instead of the host piling
+   * up bytes it then had to drop. */
+  SDL_AtomicInt in_credit[WT_STREAM_MAX];
   u64 ring_full;
   u64 consumed_calls;
   u64 capsules;
@@ -819,11 +826,23 @@ static int wt_in_slot(wt_conn* c, u32 guest);
 
 static void chunk_push(wt_conn* c, u32 kind, u32 sid, const unsigned char* buf,
                        u32 len) {
+  /* Stream bytes are never dropped: losing any of them desyncs replication
+   * for the rest of the session (actions stop working with no kick, later
+   * error 260).  The server cannot send much past what the engine has read
+   * (see in_credit), so this only holds what was already in flight. */
   if (c->chunk_bytes + len > WT_CHUNK_LIMIT) {
-    ++c->dropped;
-    fprintf(stderr, "[wt] receive buffer full (%llu B), dropped %u B\n",
-            (unsigned long long)c->chunk_bytes, len);
-    return;
+    if (kind != WT_RING_STREAM) {
+      ++c->dropped;
+      fprintf(stderr, "[wt] receive buffer full (%llu B), dropped %u B\n",
+              (unsigned long long)c->chunk_bytes, len);
+      return;
+    }
+    static u64 warned_at;
+    if (c->chunk_bytes >= warned_at + WT_CHUNK_LIMIT) {
+      warned_at = c->chunk_bytes;
+      fprintf(stderr, "[wt] engine is behind: %llu B of stream data waiting (kept)\n",
+              (unsigned long long)c->chunk_bytes);
+    }
   }
   wt_chunk* ch = (wt_chunk*)malloc(sizeof *ch + len);
   if (!ch) return;
@@ -878,6 +897,7 @@ static u32 stream_try_put(wt_conn* c, u32 sid, const unsigned char* buf,
   if (slot >= 0) {
     c->in_ring[slot] += w;
     c->in_progress_ns[slot] = SDL_GetTicksNS();
+    SDL_AddAtomicInt(&c->in_credit[slot], (int)w);
   }
   return w;
 }
@@ -1219,6 +1239,15 @@ static void wt_stream_consume(ngtcp2_conn* conn, int64_t sid, size_t n) {
   ngtcp2_conn_extend_max_stream_offset(conn, sid, (uint64_t)n);
   ngtcp2_conn_extend_max_offset(conn, (uint64_t)n);
 }
+/* Payload bytes split their credit: the connection-wide window is returned on
+ * arrival (one paused stream must never starve the others of it), the
+ * stream's own window only once the engine has read them (in_credit). */
+static void wt_conn_consume(ngtcp2_conn* conn, size_t n) {
+  if (n) ngtcp2_conn_extend_max_offset(conn, (uint64_t)n);
+}
+static void wt_stream_credit(ngtcp2_conn* conn, int64_t sid, size_t n) {
+  if (n) ngtcp2_conn_extend_max_stream_offset(conn, sid, (uint64_t)n);
+}
 
 static int wt_stream_route(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
                            const uint8_t* data, size_t len, int fin) {
@@ -1248,6 +1277,7 @@ static int wt_stream_route(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
     c->in_len[slot] = 0;
     c->in_rx[slot] = c->in_ring[slot] = c->in_waiting[slot] = 0;
     c->in_progress_ns[slot] = 0;
+    SDL_SetAtomicInt(&c->in_credit[slot], 0);
   }
   if (c->in_state[slot] == 2) {
     u32 guest = wt_in_guest(c, slot);
@@ -1256,7 +1286,8 @@ static int wt_stream_route(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
       wt_dump("quic", guest, data, (u32)len);
       wt_deliver(c, WT_RING_STREAM, guest, data, (u32)len);
     }
-    wt_stream_consume(conn, sid, len);
+    /* stream credit for these bytes is granted once the engine's ring takes them */
+    wt_conn_consume(conn, len);
     if (fin) wt_stream_accept(c, slot, 1);
     return 1;
   }
@@ -1284,7 +1315,8 @@ static int wt_stream_route(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
         wt_deliver(c, WT_RING_STREAM, wt_in_guest(c, slot), data + pos,
                    (u32)(len - pos));
       }
-      wt_stream_consume(conn, sid, len);
+      wt_stream_consume(conn, sid, pos); /* the header now; payload when read */
+      wt_conn_consume(conn, len - pos);
       if (fin) wt_stream_accept(c, slot, 1);
     } else {
       fprintf(stderr, "[wt] incoming h3 stream sid=%lld type=%llu len=%zu\n",
@@ -1326,7 +1358,8 @@ static int wt_stream_route(wt_conn* c, ngtcp2_conn* conn, int64_t sid,
       wt_deliver(c, WT_RING_STREAM, wt_in_guest(c, slot),
                  c->in_buf[slot] + pos, (u32)(n - pos));
     }
-    wt_stream_consume(conn, sid, n);
+    wt_stream_consume(conn, sid, pos); /* the header now; payload when read */
+    wt_conn_consume(conn, n - pos);
     if (fin) wt_stream_accept(c, slot, 1);
   } else {
     c->in_state[slot] = 3;
@@ -2139,8 +2172,10 @@ static void wt_conn_start(u32 id, const char* url_text, u32 hashes,
   params.initial_max_streams_uni = 100;
   params.initial_max_stream_data_bidi_local = 128 * 1024;
   params.initial_max_stream_data_bidi_remote = 128 * 1024;
-  params.initial_max_stream_data_uni = 128 * 1024;
-  params.initial_max_data = 1024 * 1024;
+  /* Chrome-sized windows.  Credit is granted only as the engine reads
+   * (in_credit), so these bound how far the server can run ahead. */
+  params.initial_max_stream_data_uni = 6 * 1024 * 1024;
+  params.initial_max_data = 15 * 1024 * 1024;
   params.max_datagram_frame_size = 1200;
   int rv = ngtcp2_conn_client_new(&conn->qc, &dcid, &scid, &conn->qpath,
                                   NGTCP2_PROTO_VER_V1, &callbacks, &settings,
@@ -2690,6 +2725,11 @@ static void wt_service_conn(wt_conn* c) {
    * a 113 B Retry from :62090 (pcap: `f0` long header, kind 3, our SCID as
    * DCID, a 20 B server SCID and a 62 B token) and nothing was sent back
    * after it. */
+  /* Credit the server for stream bytes the engine has taken (in_credit). */
+  for (int i = 0; i < WT_STREAM_MAX; ++i) {
+    int due = SDL_SetAtomicInt(&c->in_credit[i], 0);
+    if (due > 0 && c->in_sids[i]) wt_stream_credit(c->qc, c->in_sids[i], (size_t)due);
+  }
   if (ngtcp2_conn_get_expiry(c->qc) <= (ngtcp2_tstamp)wt_now_us())
     ngtcp2_conn_handle_expiry(c->qc, (ngtcp2_tstamp)wt_now_us());
   /* Send everything ngtcp2 has ready (ACKs, retransmissions, probes),
